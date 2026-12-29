@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <!-- Ultrawide chassis gradient -->
+    <linearGradient id="bezel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#3b4252"/>
+      <stop offset="100%" stop-color="#1e222a"/>
+    </linearGradient>
+    <!-- Stand gradient -->
+    <linearGradient id="stand" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2e3440"/>
+      <stop offset="100%" stop-color="#434c5e"/>
+    </linearGradient>
+    <!-- Left virtual monitor pane (cyan/teal) -->
+    <linearGradient id="paneLeft" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+    <!-- Right virtual monitor pane (indigo/blue) -->
+    <linearGradient id="paneRight" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#4f46e5"/>
+    </linearGradient>
+    <!-- Subtle glass sheen -->
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.16"/>
+      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Subtle drop shadow -->
+  <ellipse cx="64" cy="106" rx="34" ry="5" fill="#000000" opacity="0.22"/>
+
+  <!-- Minimalist ultrawide stand (V-base / bar) -->
+  <rect x="57" y="84" width="14" height="16" rx="2" fill="url(#stand)"/>
+  <rect x="38" y="97" width="52" height="7" rx="3.5" fill="#2e3440"/>
+  <rect x="38" y="97" width="52" height="3" rx="1.5" fill="#4c566a" opacity="0.7"/>
+
+  <!-- Ultrawide 21:9 monitor outer bezel -->
+  <rect x="6" y="24" width="116" height="64" rx="8" fill="url(#bezel)" stroke="#4c566a" stroke-width="1.5"/>
+
+  <!-- Inner screen recessed background -->
+  <rect x="11" y="29" width="106" height="54" rx="4" fill="#0f172a"/>
+
+  <!-- Virtual Monitor 1 (Left side pane) -->
+  <rect x="14" y="32" width="30" height="48" rx="3" fill="url(#paneLeft)"/>
+  <!-- Subtle window bar accents inside left pane -->
+  <rect x="18" y="37" width="22" height="5" rx="1.5" fill="#e0f2fe" opacity="0.65"/>
+  <rect x="18" y="45" width="22" height="14" rx="2" fill="#0c4a6e" opacity="0.35"/>
+  <rect x="18" y="62" width="16" height="12" rx="2" fill="#0c4a6e" opacity="0.28"/>
+
+  <!-- Virtual Monitor 2 (Right 16:9 main pane) -->
+  <rect x="48" y="32" width="66" height="48" rx="3" fill="url(#paneRight)"/>
+  <!-- Subtle window card accents inside right pane -->
+  <rect x="53" y="37" width="56" height="6" rx="1.5" fill="#e0e7ff" opacity="0.65"/>
+  <rect x="53" y="47" width="34" height="28" rx="2.5" fill="#1e1b4b" opacity="0.32"/>
+  <rect x="90" y="47" width="19" height="28" rx="2.5" fill="#1e1b4b" opacity="0.24"/>
+
+  <!-- Crisp virtual split indicator line -->
+  <line x1="46" y1="30" x2="46" y2="82" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="3 2.5" opacity="0.9"/>
+
+  <!-- Subtle top glass sheen across display -->
+  <rect x="11" y="29" width="106" height="54" rx="4" fill="url(#sheen)"/>
+</svg>

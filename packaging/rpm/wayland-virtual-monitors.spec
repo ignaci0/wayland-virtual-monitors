@@ -1,5 +1,5 @@
 Name:           wayland-virtual-monitors
-Version:        0.2.0
+Version:        0.2.1
 Release:        1%{?dist}
 Summary:        DE/WM-agnostic Wayland virtual monitor splitting (Software PBP)
 
@@ -69,10 +69,11 @@ install -Dm644 docs/man/vmonctl.1 %{buildroot}%{_mandir}/man1/vmonctl.1
 install -Dm644 docs/man/vmon.conf.5 %{buildroot}%{_mandir}/man5/vmon.conf.5
 install -Dm644 docs/man/vmon-presenter.8 %{buildroot}%{_mandir}/man8/vmon-presenter.8
 
-# GUI binary, desktop launcher (pointing to /usr/bin), and manpage
+# GUI binary, desktop launcher (matching GTK4 APP_ID and pointing to /usr/bin), icon, and manpage
 install -Dm755 target/release/vmon-gui %{buildroot}%{_bindir}/vmon-gui
-install -Dm644 packaging/vmon-gui.desktop %{buildroot}%{_datadir}/applications/vmon-gui.desktop
-sed -i 's|/usr/local/bin/vmon-gui|%{_bindir}/vmon-gui|g' %{buildroot}%{_datadir}/applications/vmon-gui.desktop
+install -Dm644 packaging/vmon-gui.desktop %{buildroot}%{_datadir}/applications/io.github.wayland_virtual_monitors.VmonGui.desktop
+sed -i 's|/usr/local/bin/vmon-gui|%{_bindir}/vmon-gui|g' %{buildroot}%{_datadir}/applications/io.github.wayland_virtual_monitors.VmonGui.desktop
+install -Dm644 packaging/io.github.wayland_virtual_monitors.VmonGui.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/io.github.wayland_virtual_monitors.VmonGui.svg
 install -Dm644 docs/man/vmon-gui.1 %{buildroot}%{_mandir}/man1/vmon-gui.1
 
 # Disabled systemd units, fallback script (pointing to /usr/bin and /usr/libexec),
@@ -111,10 +112,19 @@ install -Dm644 packaging/99-vmon-seat.rules %{buildroot}%{_datadir}/%{name}/99-v
 
 %files gui
 %{_bindir}/vmon-gui
-%{_datadir}/applications/vmon-gui.desktop
+%{_datadir}/applications/io.github.wayland_virtual_monitors.VmonGui.desktop
+%{_datadir}/icons/hicolor/scalable/apps/io.github.wayland_virtual_monitors.VmonGui.svg
 %{_mandir}/man1/vmon-gui.1*
 
 %changelog
+* Tue Dec 29 2026 Ignacio <ignacio@localhost> - 0.2.1-1
+- Add custom 21:9 ultrawide split-monitor SVG app icon installed into
+  hicolor/scalable/apps/.
+- Fix Wayland/Xorg dock & taskbar icon matching across all DEs by aligning the
+  desktop entry filename and StartupWMClass with GTK4 APP_ID.
+- Make vmon-gui a single-instance application (re-launching focuses the
+  existing window instead of opening duplicates).
+
 * Tue Dec 29 2026 Ignacio <ignacio@localhost> - 0.2.0-1
 - Merge wayland-virtual-monitors-systemd into the core package (obsoleting
   wayland-virtual-monitors-systemd < 0.2.0).

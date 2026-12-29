@@ -1,4 +1,4 @@
-VERSION         := 0.2.0
+VERSION         := 0.2.1
 NAME            := wayland-virtual-monitors
 PREFIX          ?= /usr/local
 MANDIR          ?= $(PREFIX)/share/man
@@ -34,7 +34,13 @@ install:
 	$(INSTALL) -Dm755 target/release/vmon-presenter "$(DESTDIR)$(PREFIX)/bin/vmon-presenter"
 	$(INSTALL) -Dm755 target/release/vmonctl "$(DESTDIR)$(PREFIX)/bin/vmonctl"
 	$(INSTALL) -Dm755 target/release/vmon-gui "$(DESTDIR)$(PREFIX)/bin/vmon-gui"
-	$(INSTALL) -Dm644 packaging/vmon-gui.desktop "$(DESTDIR)$(PREFIX)/share/applications/vmon-gui.desktop"
+	$(INSTALL) -Dm644 packaging/vmon-gui.desktop "$(DESTDIR)$(PREFIX)/share/applications/io.github.wayland_virtual_monitors.VmonGui.desktop"
+	$(INSTALL) -Dm644 packaging/io.github.wayland_virtual_monitors.VmonGui.svg "$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/io.github.wayland_virtual_monitors.VmonGui.svg"
+	rm -f "$(DESTDIR)$(PREFIX)/share/applications/vmon-gui.desktop"
+	@if [ -z "$(DESTDIR)" ]; then \
+		gtk-update-icon-cache -f -t "$(PREFIX)/share/icons/hicolor" 2>/dev/null || true; \
+		update-desktop-database "$(PREFIX)/share/applications" 2>/dev/null || true; \
+	fi
 	$(INSTALL) -Dm644 packaging/99-vmon-seat.rules "$(DESTDIR)$(PREFIX)/share/$(NAME)/99-vmon-seat.rules"
 	$(INSTALL) -Dm644 docs/man/vmonctl.1 "$(DESTDIR)$(MANDIR)/man1/vmonctl.1"
 	$(INSTALL) -Dm644 docs/man/vmon-gui.1 "$(DESTDIR)$(MANDIR)/man1/vmon-gui.1"
@@ -95,7 +101,9 @@ uninstall: uninstall-services
 	rm -f "$(DESTDIR)$(PREFIX)/bin/vmon-presenter"
 	rm -f "$(DESTDIR)$(PREFIX)/bin/vmonctl"
 	rm -f "$(DESTDIR)$(PREFIX)/bin/vmon-gui"
+	rm -f "$(DESTDIR)$(PREFIX)/share/applications/io.github.wayland_virtual_monitors.VmonGui.desktop"
 	rm -f "$(DESTDIR)$(PREFIX)/share/applications/vmon-gui.desktop"
+	rm -f "$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/io.github.wayland_virtual_monitors.VmonGui.svg"
 	rm -f "$(DESTDIR)$(PREFIX)/share/$(NAME)/99-vmon-seat.rules"
 	rmdir --ignore-fail-on-non-empty "$(DESTDIR)$(PREFIX)/share/$(NAME)" 2>/dev/null || true
 	rm -f "$(DESTDIR)$(MANDIR)/man1/vmonctl.1"

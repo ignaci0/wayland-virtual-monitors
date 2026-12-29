@@ -376,7 +376,16 @@ fn wrap_in_scroll_page(content: &GtkBox) -> ScrolledWindow {
 }
 
 fn build_ui(app: &Application) {
+    if let Some(existing) = app
+        .active_window()
+        .or_else(|| app.windows().into_iter().next())
+    {
+        existing.present();
+        return;
+    }
+
     install_css();
+    gtk4::Window::set_default_icon_name(APP_ID);
 
     let state = Rc::new(RefCell::new(AppState::new()));
     let updating_inputs = Rc::new(Cell::new(false));

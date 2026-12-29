@@ -80,22 +80,22 @@ sudo make uninstall
 
 ## Building & Installing RPM Packages (Fedora)
 
-Build versioned `0.2.0` binary RPMs and SRPM locally:
+Build versioned `0.2.1` binary RPMs and SRPM locally:
 
 ```bash
 make rpm
 ```
 
 This produces two clean packages under `dist/rpmbuild/RPMS/x86_64/`:
-- `wayland-virtual-monitors-0.2.0-1.*.rpm` — core `vmon-presenter`, `vmonctl`, `/etc/vmon/config.toml` (`noreplace`), manpages, disabled systemd units (`vmon-presenter.service`, `vmon-fallback.service`), and the inactive udev template `/usr/share/wayland-virtual-monitors/99-vmon-seat.rules` (safe to install; zero boot/udev side effects).
-- `wayland-virtual-monitors-gui-0.2.0-1.*.rpm` — GTK4 `vmon-gui`, app launcher entry, and `vmon-gui(1)`.
+- `wayland-virtual-monitors-0.2.1-1.*.rpm` — core `vmon-presenter`, `vmonctl`, `/etc/vmon/config.toml` (`noreplace`), manpages, disabled systemd units (`vmon-presenter.service`, `vmon-fallback.service`), and the inactive udev template `/usr/share/wayland-virtual-monitors/99-vmon-seat.rules` (safe to install; zero boot/udev side effects).
+- `wayland-virtual-monitors-gui-0.2.1-1.*.rpm` — GTK4 `vmon-gui`, app launcher entry, custom ultrawide icon, and `vmon-gui(1)`.
 
 Safe installation order on Fedora:
 
 ```bash
 # 1. Install core + GUI safely first (zero boot/udev side effects)
-sudo dnf install dist/rpmbuild/RPMS/x86_64/wayland-virtual-monitors-0.2.0-*.rpm \
-                 dist/rpmbuild/RPMS/x86_64/wayland-virtual-monitors-gui-0.2.0-*.rpm
+sudo dnf install dist/rpmbuild/RPMS/x86_64/wayland-virtual-monitors-0.2.1-*.rpm \
+                 dist/rpmbuild/RPMS/x86_64/wayland-virtual-monitors-gui-0.2.1-*.rpm
 
 # 2. Test safely via vmon-gui -> Daemon & System -> Start Test Mode
 #    (or: vmonctl system test-start)
