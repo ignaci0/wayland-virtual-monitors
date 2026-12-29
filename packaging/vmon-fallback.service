@@ -1,0 +1,6 @@
+[Unit]
+Description=Wayland Virtual Monitors Emergency Fallback (restore native physical display)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/vmon-fallback.sh

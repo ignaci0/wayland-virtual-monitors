@@ -1,0 +1,9 @@
+/target
+/third_party
+/dist
+**/*.rs.bk
+*.ko
+*.mod*
+*.o
+Module.symvers
+modules.order

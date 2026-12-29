@@ -1,0 +1,2118 @@
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::f64::consts::PI;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gtk4::cairo;
+use gtk4::glib;
+use gtk4::prelude::*;
+use gtk4::gdk::{ContentProvider, DragAction, Key, ModifierType};
+use gtk4::{
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, DragSource,
+    DrawingArea, DropTarget, Entry, EventControllerKey, GestureClick, HeaderBar, Image, Label,
+    ListBox, ListBoxRow, Orientation, PolicyType, Scale, ScrolledWindow, SelectionMode, Separator,
+    SpinButton, Stack, StackTransitionType, ToggleButton,
+};
+
+use vmon_core::client::{DaemonStatus, VmonClient};
+use vmon_core::config::{LayoutProfile, VirtualMonitorRect, VmonConfig};
+use vmon_core::ipc::SplitDirection;
+use vmon_core::layout::{
+    clamp_to_physical, format_aspect_ratio, resize_to_aspect, resolve_overlaps,
+    split_monitor_in_list, AspectLock,
+};
+use vmon_core::systemd;
+
+const APP_ID: &str = "io.github.wayland_virtual_monitors.VmonGui";
+
+#[derive(Debug, Clone)]
+struct AppState {
+    client: VmonClient,
+    config_path: PathBuf,
+    phys_width: u32,
+    phys_height: u32,
+    phys_refresh_hz: u32,
+    active_layout: String,
+    editing_layout: String,
+    daemon_status: Option<DaemonStatus>,
+    preset_profiles: BTreeMap<String, LayoutProfile>,
+    saved_profiles: BTreeMap<String, LayoutProfile>,
+    layout_order: Vec<String>,
+    draft_monitors: Vec<VirtualMonitorRect>,
+    selected_idx: Option<usize>,
+    dirty: bool,
+}
+
+impl AppState {
+    fn new() -> Self {
+        let config_path = VmonConfig::find_default_path();
+        let mut s = Self {
+            client: VmonClient::default(),
+            config_path,
+            phys_width: 3440,
+            phys_height: 1440,
+            phys_refresh_hz: 100,
+            active_layout: "fullscreen".to_string(),
+            editing_layout: "fullscreen".to_string(),
+            daemon_status: None,
+            preset_profiles: BTreeMap::new(),
+            saved_profiles: BTreeMap::new(),
+            layout_order: Vec::new(),
+            draft_monitors: Vec::new(),
+            selected_idx: None,
+            dirty: false,
+        };
+        s.refresh_from_daemon();
+        s
+    }
+
+    fn refresh_from_daemon(&mut self) {
+        if let Ok(st) = self.client.status() {
+            self.phys_width = st.physical_width.max(1);
+            self.phys_height = st.physical_height.max(1);
+            self.phys_refresh_hz = st.physical_refresh_hz;
+            self.active_layout = st.active_layout.clone();
+            if !self.dirty {
+                self.editing_layout = st.active_layout.clone();
+                self.draft_monitors = st.outputs.iter().map(|o| o.rect.clone()).collect();
+                self.selected_idx = if self.draft_monitors.is_empty() {
+                    None
+                } else {
+                    Some(
+                        self.selected_idx
+                            .unwrap_or(0)
+                            .min(self.draft_monitors.len() - 1),
+                    )
+                };
+            }
+            self.daemon_status = Some(st);
+        } else {
+            self.daemon_status = None;
+        }
+
+        if let Ok(cfg) = VmonConfig::from_file(&self.config_path) {
+            if self.daemon_status.is_none() && cfg.physical.width > 0 && cfg.physical.height > 0 {
+                self.phys_width = cfg.physical.width;
+                self.phys_height = cfg.physical.height;
+            }
+            let (pw, ph) = (self.phys_width, self.phys_height);
+            self.preset_profiles = cfg
+                .layouts
+                .iter()
+                .map(|(k, v)| (k.clone(), v.resolved(pw, ph)))
+                .collect();
+            self.saved_profiles = self.preset_profiles.clone();
+            self.layout_order = cfg.ordered_layout_names();
+            if self.draft_monitors.is_empty() {
+                if let Some(prof) = self.preset_profiles.get(&cfg.default_layout) {
+                    self.active_layout = cfg.default_layout.clone();
+                    self.editing_layout = cfg.default_layout.clone();
+                    self.draft_monitors = prof.monitors.clone();
+                    self.selected_idx = Some(0);
+                }
+            }
+        }
+
+        if let Ok((active, layouts)) = self.client.list_layouts() {
+            self.active_layout = active;
+            for l in layouts {
+                if !self.layout_order.contains(&l.name) {
+                    self.layout_order.push(l.name.clone());
+                }
+                if !l.monitors.is_empty() {
+                    self.preset_profiles.insert(
+                        l.name,
+                        LayoutProfile {
+                            description: l.description,
+                            monitors: l.monitors,
+                        },
+                    );
+                }
+            }
+        }
+        self.sync_layout_order();
+    }
+
+    fn sync_layout_order(&mut self) {
+        self.layout_order
+            .retain(|name| self.preset_profiles.contains_key(name));
+        for name in self.preset_profiles.keys() {
+            if !self.layout_order.contains(name) {
+                self.layout_order.push(name.clone());
+            }
+        }
+    }
+
+    fn reorder_layout(&mut self, from_name: &str, to_name: &str) -> bool {
+        self.sync_layout_order();
+        let Some(from_idx) = self.layout_order.iter().position(|n| n == from_name) else {
+            return false;
+        };
+        let Some(to_idx) = self.layout_order.iter().position(|n| n == to_name) else {
+            return false;
+        };
+        if from_idx == to_idx {
+            return false;
+        }
+        let item = self.layout_order.remove(from_idx);
+        self.layout_order.insert(to_idx, item);
+        self.persist_layout_order();
+        true
+    }
+
+    fn move_editing_layout(&mut self, delta: isize) -> bool {
+        self.sync_layout_order();
+        let Some(idx) = self
+            .layout_order
+            .iter()
+            .position(|n| n == &self.editing_layout)
+        else {
+            return false;
+        };
+        let new_idx = (idx as isize + delta).clamp(0, self.layout_order.len().saturating_sub(1) as isize) as usize;
+        if new_idx == idx {
+            return false;
+        }
+        let item = self.layout_order.remove(idx);
+        self.layout_order.insert(new_idx, item);
+        self.persist_layout_order();
+        true
+    }
+
+    fn persist_layout_order(&mut self) {
+        let write_path = if !systemd::is_root() {
+            VmonConfig::user_config_path().unwrap_or_else(|| self.config_path.clone())
+        } else {
+            self.config_path.clone()
+        };
+        let base_cfg = VmonConfig::from_file(&write_path)
+            .or_else(|_| VmonConfig::from_file(&self.config_path));
+        if let Ok(mut cfg) = base_cfg {
+            cfg.layout_order = self.layout_order.clone();
+            if cfg.save_to_file(&write_path).is_ok() {
+                self.config_path = write_path;
+                let _ = self.client.reload_config();
+            }
+        }
+    }
+
+    fn next_new_layout_name(&self) -> String {
+        for n in 1..1000 {
+            let candidate = format!("layout-{n}");
+            if !self.preset_profiles.contains_key(&candidate) {
+                return candidate;
+            }
+        }
+        "custom".to_string()
+    }
+}
+
+fn main() -> glib::ExitCode {
+    // Handle self-invoked privileged install/uninstall actions (via pkexec) without starting GTK.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(cmd) = args.get(1).map(|s| s.as_str()) {
+        if cmd == "--privileged-install" {
+            let bin_dir = args
+                .get(2)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                        .unwrap_or_else(|| PathBuf::from("."))
+                });
+            let cfg_path = args.get(3).map(PathBuf::from);
+            match systemd::install_system_files(&bin_dir, cfg_path.as_deref(), true) {
+                Ok(msg) => {
+                    println!("{msg}");
+                    return glib::ExitCode::SUCCESS;
+                }
+                Err(e) => {
+                    eprintln!("{e:#}");
+                    return glib::ExitCode::FAILURE;
+                }
+            }
+        } else if cmd == "--privileged-uninstall" {
+            match systemd::uninstall_system_files() {
+                Ok(msg) => {
+                    println!("{msg}");
+                    return glib::ExitCode::SUCCESS;
+                }
+                Err(e) => {
+                    eprintln!("{e:#}");
+                    return glib::ExitCode::FAILURE;
+                }
+            }
+        } else if cmd == "--privileged-test-start" {
+            let bin_dir = args
+                .get(2)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                        .unwrap_or_else(|| PathBuf::from("."))
+                });
+            let cfg_path = args
+                .get(3)
+                .map(PathBuf::from)
+                .unwrap_or_else(VmonConfig::find_default_path);
+            match systemd::start_ram_test(&bin_dir, &cfg_path) {
+                Ok(msg) => {
+                    println!("{msg}");
+                    return glib::ExitCode::SUCCESS;
+                }
+                Err(e) => {
+                    eprintln!("{e:#}");
+                    return glib::ExitCode::FAILURE;
+                }
+            }
+        } else if cmd == "--privileged-test-stop" {
+            match systemd::stop_ram_test() {
+                Ok(msg) => {
+                    println!("{msg}");
+                    return glib::ExitCode::SUCCESS;
+                }
+                Err(e) => {
+                    eprintln!("{e:#}");
+                    return glib::ExitCode::FAILURE;
+                }
+            }
+        }
+    }
+
+    let app = Application::builder().application_id(APP_ID).build();
+    app.connect_activate(build_ui);
+    app.run()
+}
+
+fn make_section_heading(text: &str) -> Label {
+    let lbl = Label::new(Some(text));
+    lbl.set_halign(Align::Start);
+    lbl.add_css_class("heading");
+    lbl.set_margin_top(6);
+    lbl.set_margin_bottom(2);
+    lbl
+}
+
+fn make_reset_button(tooltip: &str) -> Button {
+    let btn = Button::from_icon_name("edit-undo-symbolic");
+    btn.add_css_class("flat");
+    btn.set_valign(Align::Center);
+    btn.set_tooltip_text(Some(tooltip));
+    btn
+}
+
+fn make_pref_row_with_reset(
+    title: &str,
+    subtitle: Option<&str>,
+    control: &impl IsA<gtk4::Widget>,
+    reset_btn: &Button,
+) -> ListBoxRow {
+    let container = GtkBox::new(Orientation::Horizontal, 6);
+    container.set_valign(Align::Center);
+    control.set_valign(Align::Center);
+    container.append(control);
+    container.append(reset_btn);
+    make_pref_row(title, subtitle, &container)
+}
+
+fn make_pref_row(
+    title: &str,
+    subtitle: Option<&str>,
+    control: &impl IsA<gtk4::Widget>,
+) -> ListBoxRow {
+    let row_box = GtkBox::new(Orientation::Horizontal, 12);
+    row_box.set_margin_top(10);
+    row_box.set_margin_bottom(10);
+    row_box.set_margin_start(14);
+    row_box.set_margin_end(14);
+
+    let text_col = GtkBox::new(Orientation::Vertical, 2);
+    text_col.set_hexpand(true);
+    text_col.set_valign(Align::Center);
+
+    let title_lbl = Label::new(Some(title));
+    title_lbl.set_halign(Align::Start);
+    title_lbl.add_css_class("row-title");
+    text_col.append(&title_lbl);
+
+    if let Some(sub) = subtitle {
+        let sub_lbl = Label::new(Some(sub));
+        sub_lbl.set_halign(Align::Start);
+        sub_lbl.add_css_class("dim-label");
+        sub_lbl.add_css_class("caption");
+        text_col.append(&sub_lbl);
+    }
+
+    control.set_valign(Align::Center);
+    row_box.append(&text_col);
+    row_box.append(control);
+
+    let row = ListBoxRow::new();
+    row.set_activatable(false);
+    row.set_selectable(false);
+    row.set_child(Some(&row_box));
+    row
+}
+
+fn wrap_in_scroll_page(content: &GtkBox) -> ScrolledWindow {
+    let scroll = ScrolledWindow::new();
+    scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
+    scroll.set_vexpand(true);
+    scroll.set_hexpand(true);
+
+    let outer = GtkBox::new(Orientation::Horizontal, 0);
+    outer.set_halign(Align::Center);
+    content.set_width_request(660);
+    content.set_margin_top(20);
+    content.set_margin_bottom(24);
+    content.set_margin_start(20);
+    content.set_margin_end(20);
+    outer.append(content);
+    scroll.set_child(Some(&outer));
+    scroll
+}
+
+fn build_ui(app: &Application) {
+    install_css();
+
+    let state = Rc::new(RefCell::new(AppState::new()));
+    let updating_inputs = Rc::new(Cell::new(false));
+    let rebuilding_sidebar = Rc::new(Cell::new(false));
+
+    let window = ApplicationWindow::builder()
+        .application(app)
+        .title("Virtual Monitors")
+        .default_width(980)
+        .default_height(740)
+        .build();
+
+    // GNOME Settings style HeaderBar with centered title + subtitle
+    let header = HeaderBar::new();
+    let title_box = GtkBox::new(Orientation::Vertical, 0);
+    title_box.set_valign(Align::Center);
+    let title_lbl = Label::new(Some("Virtual Monitors"));
+    title_lbl.add_css_class("title");
+    let subtitle_lbl = Label::new(Some("Connecting…"));
+    subtitle_lbl.add_css_class("subtitle");
+    subtitle_lbl.add_css_class("dim-label");
+    title_box.append(&title_lbl);
+    title_box.append(&subtitle_lbl);
+    header.set_title_widget(Some(&title_box));
+
+    let refresh_btn = Button::from_icon_name("view-refresh-symbolic");
+    refresh_btn.set_tooltip_text(Some("Refresh live daemon state"));
+    let reload_btn = Button::with_label("Reload");
+    reload_btn.set_tooltip_text(Some("Reload presets from config.toml"));
+    header.pack_start(&refresh_btn);
+    header.pack_start(&reload_btn);
+    window.set_titlebar(Some(&header));
+
+    // Split shell: Left Sidebar (Layouts list + '+' button + Daemon & System) | Right Stack
+    let shell = GtkBox::new(Orientation::Horizontal, 0);
+    shell.set_vexpand(true);
+    shell.set_hexpand(true);
+
+    let sidebar_box = GtkBox::new(Orientation::Vertical, 0);
+    sidebar_box.set_width_request(245);
+    sidebar_box.add_css_class("sidebar-pane");
+
+    // Sidebar header: "Layouts" + "+" button
+    let layouts_hdr = GtkBox::new(Orientation::Horizontal, 6);
+    layouts_hdr.set_margin_top(12);
+    layouts_hdr.set_margin_bottom(6);
+    layouts_hdr.set_margin_start(14);
+    layouts_hdr.set_margin_end(10);
+
+    let layouts_hdr_lbl = Label::new(Some("Layouts"));
+    layouts_hdr_lbl.set_halign(Align::Start);
+    layouts_hdr_lbl.set_hexpand(true);
+    layouts_hdr_lbl.add_css_class("sidebar-heading");
+    layouts_hdr_lbl.add_css_class("dim-label");
+
+    let btn_move_up = Button::from_icon_name("go-up-symbolic");
+    btn_move_up.add_css_class("flat");
+    btn_move_up.set_tooltip_text(Some("Move selected layout up"));
+
+    let btn_move_down = Button::from_icon_name("go-down-symbolic");
+    btn_move_down.add_css_class("flat");
+    btn_move_down.set_tooltip_text(Some("Move selected layout down"));
+
+    let btn_new_layout = Button::from_icon_name("list-add-symbolic");
+    btn_new_layout.add_css_class("flat");
+    btn_new_layout.set_tooltip_text(Some("Create new layout (starts with a single virtual monitor)"));
+    layouts_hdr.append(&layouts_hdr_lbl);
+    layouts_hdr.append(&btn_move_up);
+    layouts_hdr.append(&btn_move_down);
+    layouts_hdr.append(&btn_new_layout);
+    sidebar_box.append(&layouts_hdr);
+
+    // Scrollable list of layouts in left sidebar
+    let layouts_scroll = ScrolledWindow::new();
+    layouts_scroll.set_policy(PolicyType::Never, PolicyType::Automatic);
+    layouts_scroll.set_vexpand(true);
+
+    let layouts_sidebar_list = ListBox::new();
+    layouts_sidebar_list.set_selection_mode(SelectionMode::Single);
+    layouts_sidebar_list.add_css_class("navigation-sidebar");
+    layouts_scroll.set_child(Some(&layouts_sidebar_list));
+    sidebar_box.append(&layouts_scroll);
+
+    // Bottom pinned item: Daemon & System
+    sidebar_box.append(&Separator::new(Orientation::Horizontal));
+    let system_sidebar_list = ListBox::new();
+    system_sidebar_list.set_selection_mode(SelectionMode::Single);
+    system_sidebar_list.add_css_class("navigation-sidebar");
+
+    let sys_nav_box = GtkBox::new(Orientation::Horizontal, 10);
+    sys_nav_box.set_margin_top(10);
+    sys_nav_box.set_margin_bottom(10);
+    sys_nav_box.set_margin_start(12);
+    sys_nav_box.set_margin_end(12);
+    sys_nav_box.append(&Image::from_icon_name("emblem-system-symbolic"));
+    let sys_nav_lbl = Label::new(Some("Daemon & System"));
+    sys_nav_lbl.set_halign(Align::Start);
+    sys_nav_box.append(&sys_nav_lbl);
+    let nav_system_row = ListBoxRow::new();
+    nav_system_row.set_child(Some(&sys_nav_box));
+    system_sidebar_list.append(&nav_system_row);
+    sidebar_box.append(&system_sidebar_list);
+
+    shell.append(&sidebar_box);
+    shell.append(&Separator::new(Orientation::Vertical));
+
+    // Right content stack (no bottom bar)
+    let stack = Stack::new();
+    stack.set_transition_type(StackTransitionType::Crossfade);
+    stack.set_transition_duration(140);
+    stack.set_vexpand(true);
+    stack.set_hexpand(true);
+
+    // ── Page 1: Layout Profile + Display Arrangement + Selected Monitor ──────
+    let page_displays = GtkBox::new(Orientation::Vertical, 14);
+
+    // Layout Name, Apply, Save, Delete & Reset card at the top
+    let layout_meta_list = ListBox::new();
+    layout_meta_list.set_selection_mode(SelectionMode::None);
+    layout_meta_list.add_css_class("boxed-list");
+
+    let layout_ctrl_box = GtkBox::new(Orientation::Horizontal, 8);
+    let entry_layout_name = Entry::new();
+    entry_layout_name.set_width_chars(16);
+    let btn_apply_live = Button::with_label("Apply");
+    btn_apply_live.add_css_class("suggested-action");
+    btn_apply_live.set_tooltip_text(Some("Activate this layout live on your monitors"));
+    let btn_save_layout = Button::with_label("Save");
+    btn_save_layout.set_tooltip_text(Some("Save layout profile (Ctrl+S)"));
+    let btn_delete_layout = Button::with_label("Delete");
+    btn_delete_layout.add_css_class("destructive-action");
+    let btn_reset_layout = make_reset_button("Rollback entire layout to last saved state");
+    layout_ctrl_box.append(&entry_layout_name);
+    layout_ctrl_box.append(&btn_apply_live);
+    layout_ctrl_box.append(&btn_save_layout);
+    layout_ctrl_box.append(&btn_delete_layout);
+    layout_meta_list.append(&make_pref_row_with_reset(
+        "Layout Profile",
+        Some("Activate live, save to ~/.config/vmon/config.toml, or delete"),
+        &layout_ctrl_box,
+        &btn_reset_layout,
+    ));
+    page_displays.append(&layout_meta_list);
+
+    page_displays.append(&make_section_heading("Display Arrangement"));
+
+    let arrangement_card = GtkBox::new(Orientation::Vertical, 0);
+    arrangement_card.add_css_class("card");
+
+    let canvas = DrawingArea::new();
+    canvas.set_content_height(230);
+    canvas.set_hexpand(true);
+    arrangement_card.append(&canvas);
+
+    let action_strip = GtkBox::new(Orientation::Horizontal, 8);
+    action_strip.set_margin_top(10);
+    action_strip.set_margin_bottom(10);
+    action_strip.set_margin_start(12);
+    action_strip.set_margin_end(12);
+
+    let btn_split_h = Button::with_label("Split Top / Bottom");
+    let btn_split_v = Button::with_label("Split Left / Right");
+    let btn_add_mon = Button::with_label("Add Monitor");
+    let btn_del_mon = Button::with_label("Remove");
+    btn_del_mon.add_css_class("destructive-action");
+
+    let spacer = GtkBox::new(Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+
+    action_strip.append(&btn_split_h);
+    action_strip.append(&btn_split_v);
+    action_strip.append(&spacer);
+    action_strip.append(&btn_add_mon);
+    action_strip.append(&btn_del_mon);
+    arrangement_card.append(&action_strip);
+    page_displays.append(&arrangement_card);
+
+    page_displays.append(&make_section_heading("Selected Monitor"));
+
+    let inspector_list = ListBox::new();
+    inspector_list.set_selection_mode(SelectionMode::None);
+    inspector_list.add_css_class("boxed-list");
+
+    let entry_name = Entry::new();
+    entry_name.set_width_chars(18);
+    let btn_reset_name = make_reset_button("Rollback monitor name to saved value");
+    inspector_list.append(&make_pref_row_with_reset(
+        "Name",
+        Some("Identifier shown in layouts and vmonctl"),
+        &entry_name,
+        &btn_reset_name,
+    ));
+
+    let pos_box = GtkBox::new(Orientation::Horizontal, 8);
+    let spin_x = SpinButton::with_range(0.0, 3440.0, 10.0);
+    let spin_y = SpinButton::with_range(0.0, 1440.0, 10.0);
+    pos_box.append(&Label::new(Some("X")));
+    pos_box.append(&spin_x);
+    pos_box.append(&Label::new(Some("Y")));
+    pos_box.append(&spin_y);
+    let btn_reset_pos = make_reset_button("Rollback X/Y position to saved value");
+    inspector_list.append(&make_pref_row_with_reset(
+        "Position",
+        Some("Top-left offset inside the physical monitor"),
+        &pos_box,
+        &btn_reset_pos,
+    ));
+
+    let size_box = GtkBox::new(Orientation::Horizontal, 8);
+    let spin_w = SpinButton::with_range(64.0, 3440.0, 10.0);
+    let spin_h = SpinButton::with_range(64.0, 1440.0, 10.0);
+    size_box.append(&spin_w);
+    size_box.append(&Label::new(Some("×")));
+    size_box.append(&spin_h);
+    let btn_reset_size = make_reset_button("Rollback resolution to saved value");
+    inspector_list.append(&make_pref_row_with_reset(
+        "Resolution",
+        Some("Clamped to physical bounds; trims overlapped neighbors"),
+        &size_box,
+        &btn_reset_size,
+    ));
+
+    let aspect_col = GtkBox::new(Orientation::Vertical, 6);
+    aspect_col.set_halign(Align::End);
+
+    let lock_linked = GtkBox::new(Orientation::Horizontal, 0);
+    lock_linked.add_css_class("linked");
+    lock_linked.set_halign(Align::End);
+    let toggle_lock_h = ToggleButton::with_label("Lock Height");
+    toggle_lock_h.set_active(true);
+    let toggle_lock_w = ToggleButton::with_label("Lock Width");
+    toggle_lock_w.set_group(Some(&toggle_lock_h));
+    lock_linked.append(&toggle_lock_h);
+    lock_linked.append(&toggle_lock_w);
+    aspect_col.append(&lock_linked);
+
+    let aspect_pills = GtkBox::new(Orientation::Horizontal, 4);
+    aspect_pills.set_halign(Align::End);
+    let common_aspects: &[(&str, u32, u32)] = &[
+        ("16:9", 16, 9),
+        ("16:10", 16, 10),
+        ("21:9", 21, 9),
+        ("4:3", 4, 3),
+        ("3:2", 3, 2),
+        ("1:1", 1, 1),
+        ("9:16", 9, 16),
+    ];
+    let mut aspect_buttons: Vec<(Button, u32, u32)> = Vec::new();
+    for &(label, aw, ah) in common_aspects {
+        let btn = Button::with_label(label);
+        btn.add_css_class("pill-btn");
+        aspect_pills.append(&btn);
+        aspect_buttons.push((btn, aw, ah));
+    }
+    aspect_col.append(&aspect_pills);
+    let btn_reset_aspect = make_reset_button("Rollback position & resolution to saved value");
+    inspector_list.append(&make_pref_row_with_reset(
+        "Aspect Ratio",
+        Some("Resize pane keeping one axis fixed"),
+        &aspect_col,
+        &btn_reset_aspect,
+    ));
+
+    let ratio_box = GtkBox::new(Orientation::Horizontal, 8);
+    let ratio_val_lbl = Label::new(Some("50%"));
+    ratio_val_lbl.set_width_chars(4);
+    let ratio_scale = Scale::with_range(Orientation::Horizontal, 10.0, 90.0, 1.0);
+    ratio_scale.set_value(50.0);
+    ratio_scale.set_width_request(200);
+    ratio_box.append(&ratio_scale);
+    ratio_box.append(&ratio_val_lbl);
+    let btn_reset_ratio = make_reset_button("Reset split ratio to 50%");
+    inspector_list.append(&make_pref_row_with_reset(
+        "Split Ratio",
+        Some("Proportion used by Split Top/Bottom and Left/Right"),
+        &ratio_box,
+        &btn_reset_ratio,
+    ));
+
+    page_displays.append(&inspector_list);
+    stack.add_named(&wrap_in_scroll_page(&page_displays), Some("displays"));
+
+    // ── Page 2: Daemon & System ──────────────────────────────────────────────
+    let page_system = GtkBox::new(Orientation::Vertical, 14);
+
+    // Card 1: Safe RAM-Only Test Mode (hidden automatically when permanent installation is active/enabled)
+    let test_section_box = GtkBox::new(Orientation::Vertical, 8);
+    test_section_box.append(&make_section_heading("Try Safely (RAM-Only Test Mode)"));
+
+    let test_list = ListBox::new();
+    test_list.set_selection_mode(SelectionMode::None);
+    test_list.add_css_class("boxed-list");
+
+    let test_controls = GtkBox::new(Orientation::Horizontal, 8);
+    let btn_test_start = Button::with_label("Start Test Mode");
+    btn_test_start.add_css_class("suggested-action");
+    let btn_test_stop = Button::with_label("Stop & Restore Native");
+    test_controls.append(&btn_test_start);
+    test_controls.append(&btn_test_stop);
+
+    let test_title_lbl = Label::new(Some("Non-Persistent Session Test (vmon-presenter-test.service)"));
+    test_title_lbl.set_halign(Align::Start);
+    test_title_lbl.add_css_class("row-title");
+    let test_sub_lbl = Label::new(Some(
+        "Isolates your physical monitor only in RAM (/run/udev/rules.d) so rebooting always restores stock settings. Save open work first—this restarts your login manager.",
+    ));
+    test_sub_lbl.set_halign(Align::Start);
+    test_sub_lbl.set_wrap(true);
+    test_sub_lbl.add_css_class("dim-label");
+    test_sub_lbl.add_css_class("caption");
+
+    let test_row_box = GtkBox::new(Orientation::Horizontal, 12);
+    test_row_box.set_margin_top(10);
+    test_row_box.set_margin_bottom(10);
+    test_row_box.set_margin_start(14);
+    test_row_box.set_margin_end(14);
+    let test_text_col = GtkBox::new(Orientation::Vertical, 2);
+    test_text_col.set_hexpand(true);
+    test_text_col.append(&test_title_lbl);
+    test_text_col.append(&test_sub_lbl);
+    test_controls.set_valign(Align::Center);
+    test_row_box.append(&test_text_col);
+    test_row_box.append(&test_controls);
+    let test_row = ListBoxRow::new();
+    test_row.set_activatable(false);
+    test_row.set_selectable(false);
+    test_row.set_child(Some(&test_row_box));
+    test_list.append(&test_row);
+    test_section_box.append(&test_list);
+    page_system.append(&test_section_box);
+
+    // Card 2: Permanent Service Lifecycle (strictly vmon-presenter.service, never mixed with test mode)
+    page_system.append(&make_section_heading("Permanent Service Lifecycle"));
+
+    let svc_list = ListBox::new();
+    svc_list.set_selection_mode(SelectionMode::None);
+    svc_list.add_css_class("boxed-list");
+
+    let svc_controls = GtkBox::new(Orientation::Horizontal, 0);
+    svc_controls.add_css_class("linked");
+    let btn_svc_start = Button::with_label("Start");
+    let btn_svc_restart = Button::with_label("Restart");
+    let btn_svc_stop = Button::with_label("Stop");
+    svc_controls.append(&btn_svc_start);
+    svc_controls.append(&btn_svc_restart);
+    svc_controls.append(&btn_svc_stop);
+
+    let svc_title_lbl = Label::new(Some("vmon-presenter.service"));
+    svc_title_lbl.set_halign(Align::Start);
+    svc_title_lbl.add_css_class("row-title");
+    let svc_sub_lbl = Label::new(Some("Checking permanent service state…"));
+    svc_sub_lbl.set_halign(Align::Start);
+    svc_sub_lbl.set_wrap(true);
+    svc_sub_lbl.add_css_class("dim-label");
+    svc_sub_lbl.add_css_class("caption");
+
+    let svc_row_box = GtkBox::new(Orientation::Horizontal, 12);
+    svc_row_box.set_margin_top(10);
+    svc_row_box.set_margin_bottom(10);
+    svc_row_box.set_margin_start(14);
+    svc_row_box.set_margin_end(14);
+    let svc_text_col = GtkBox::new(Orientation::Vertical, 2);
+    svc_text_col.set_hexpand(true);
+    svc_text_col.append(&svc_title_lbl);
+    svc_text_col.append(&svc_sub_lbl);
+    svc_controls.set_valign(Align::Center);
+    svc_row_box.append(&svc_text_col);
+    svc_row_box.append(&svc_controls);
+    let svc_row = ListBoxRow::new();
+    svc_row.set_activatable(false);
+    svc_row.set_selectable(false);
+    svc_row.set_child(Some(&svc_row_box));
+    svc_list.append(&svc_row);
+
+    // Boot enable / disable + daemon-reload row (all pure D-Bus + Polkit)
+    let boot_controls = GtkBox::new(Orientation::Horizontal, 6);
+    let boot_linked = GtkBox::new(Orientation::Horizontal, 0);
+    boot_linked.add_css_class("linked");
+    let btn_boot_enable = Button::with_label("Enable");
+    let btn_boot_disable = Button::with_label("Disable");
+    boot_linked.append(&btn_boot_enable);
+    boot_linked.append(&btn_boot_disable);
+    let btn_daemon_reload = Button::with_label("Daemon Reload");
+    boot_controls.append(&boot_linked);
+    boot_controls.append(&btn_daemon_reload);
+
+    let boot_sub_lbl = Label::new(Some("Checking boot state…"));
+    boot_sub_lbl.set_halign(Align::Start);
+    boot_sub_lbl.set_wrap(true);
+    boot_sub_lbl.add_css_class("dim-label");
+    boot_sub_lbl.add_css_class("caption");
+    let boot_row_box = GtkBox::new(Orientation::Horizontal, 12);
+    boot_row_box.set_margin_top(10);
+    boot_row_box.set_margin_bottom(10);
+    boot_row_box.set_margin_start(14);
+    boot_row_box.set_margin_end(14);
+    let boot_text_col = GtkBox::new(Orientation::Vertical, 2);
+    boot_text_col.set_hexpand(true);
+    let boot_title_lbl = Label::new(Some("Start on Boot & Systemd"));
+    boot_title_lbl.set_halign(Align::Start);
+    boot_title_lbl.add_css_class("row-title");
+    boot_text_col.append(&boot_title_lbl);
+    boot_text_col.append(&boot_sub_lbl);
+    boot_controls.set_valign(Align::Center);
+    boot_row_box.append(&boot_text_col);
+    boot_row_box.append(&boot_controls);
+    let boot_row = ListBoxRow::new();
+    boot_row.set_activatable(false);
+    boot_row.set_selectable(false);
+    boot_row.set_child(Some(&boot_row_box));
+    svc_list.append(&boot_row);
+    page_system.append(&svc_list);
+
+    // Card 3: Permanent installation status rows
+    page_system.append(&make_section_heading("Permanent Installation"));
+
+    let install_list = ListBox::new();
+    install_list.set_selection_mode(SelectionMode::None);
+    install_list.add_css_class("boxed-list");
+
+    let lbl_units_status = Label::new(Some("…"));
+    let lbl_udev_status = Label::new(Some("…"));
+    let lbl_bins_status = Label::new(Some("…"));
+    let lbl_kmod_status = Label::new(Some("…"));
+
+    install_list.append(&make_pref_row(
+        "Systemd Units & Emergency Fallback",
+        Some("Starts vmon-presenter before login; automatically restores native display if startup fails."),
+        &lbl_units_status,
+    ));
+    install_list.append(&make_pref_row(
+        "Udev Seat Isolation Rule",
+        Some("Hides the physical KMS node from seat0 so GNOME/KDE/Sway use virtual monitors without DRM conflicts while keeping GPU 3D acceleration."),
+        &lbl_udev_status,
+    ));
+    install_list.append(&make_pref_row(
+        "System Binaries & Config",
+        Some("Installs vmon-presenter, vmonctl, and vmon-gui into /usr/local/bin and your layout config into /etc/vmon/config.toml."),
+        &lbl_bins_status,
+    ));
+    install_list.append(&make_pref_row(
+        "Hermes-KMS Kernel Module",
+        Some("Virtual DRM/KMS driver that exposes software-defined monitors to any Wayland compositor or Xorg."),
+        &lbl_kmod_status,
+    ));
+    page_system.append(&install_list);
+
+    // Centered primary action bar below the installation checklist
+    let install_footer = GtkBox::new(Orientation::Vertical, 8);
+    install_footer.set_halign(Align::Center);
+    install_footer.set_margin_top(6);
+
+    let install_actions = GtkBox::new(Orientation::Horizontal, 12);
+    install_actions.set_halign(Align::Center);
+    let btn_install_perm = Button::with_label("Install Permanently");
+    btn_install_perm.add_css_class("suggested-action");
+    let btn_uninstall_perm = Button::with_label("Uninstall");
+    btn_uninstall_perm.add_css_class("destructive-action");
+    install_actions.append(&btn_install_perm);
+    install_actions.append(&btn_uninstall_perm);
+
+    let install_result_lbl = Label::new(Some(
+        "Applies all items above: installs binaries, units, udev rule, enables on boot, and reloads systemd.",
+    ));
+    install_result_lbl.set_halign(Align::Center);
+    install_result_lbl.set_wrap(true);
+    install_result_lbl.add_css_class("dim-label");
+    install_result_lbl.add_css_class("caption");
+
+    install_footer.append(&install_actions);
+    install_footer.append(&install_result_lbl);
+    page_system.append(&install_footer);
+
+    stack.add_named(&wrap_in_scroll_page(&page_system), Some("system"));
+
+    shell.append(&stack);
+    window.set_child(Some(&shell));
+
+    // Populate inspector controls cleanly
+    let populate_inspector: Rc<dyn Fn(&AppState)> = {
+        let updating_inputs = Rc::clone(&updating_inputs);
+        let entry_layout_name = entry_layout_name.clone();
+        let entry_name = entry_name.clone();
+        let spin_x = spin_x.clone();
+        let spin_y = spin_y.clone();
+        let spin_w = spin_w.clone();
+        let spin_h = spin_h.clone();
+        Rc::new(move |st: &AppState| {
+            updating_inputs.set(true);
+            entry_layout_name.set_text(&st.editing_layout);
+            spin_x.set_range(0.0, st.phys_width.saturating_sub(64) as f64);
+            spin_y.set_range(0.0, st.phys_height.saturating_sub(64) as f64);
+            spin_w.set_range(64.0, st.phys_width.max(64) as f64);
+            spin_h.set_range(64.0, st.phys_height.max(64) as f64);
+            if let Some(idx) = st.selected_idx {
+                if let Some(mon) = st.draft_monitors.get(idx) {
+                    entry_name.set_text(&mon.name);
+                    spin_x.set_value(mon.x as f64);
+                    spin_y.set_value(mon.y as f64);
+                    spin_w.set_value(mon.width as f64);
+                    spin_h.set_value(mon.height as f64);
+                }
+            }
+            updating_inputs.set(false);
+        })
+    };
+
+    // Full UI sync helper (rebuilds left sidebar layouts list + header + system info)
+    let sync_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    let sync_ui: Rc<dyn Fn()> = {
+        let state = Rc::clone(&state);
+        let sync_slot_inner = Rc::clone(&sync_slot);
+        let rebuilding_sidebar = Rc::clone(&rebuilding_sidebar);
+        let populate_inspector = Rc::clone(&populate_inspector);
+        let subtitle_lbl = subtitle_lbl.clone();
+        let test_section_box = test_section_box.clone();
+        let test_title_lbl = test_title_lbl.clone();
+        let svc_title_lbl = svc_title_lbl.clone();
+        let svc_sub_lbl = svc_sub_lbl.clone();
+        let svc_controls = svc_controls.clone();
+        let boot_controls = boot_controls.clone();
+        let boot_sub_lbl = boot_sub_lbl.clone();
+        let lbl_units_status = lbl_units_status.clone();
+        let lbl_udev_status = lbl_udev_status.clone();
+        let lbl_bins_status = lbl_bins_status.clone();
+        let lbl_kmod_status = lbl_kmod_status.clone();
+        let layouts_sidebar_list = layouts_sidebar_list.clone();
+        let canvas = canvas.clone();
+
+        Rc::new(move || {
+            let st = state.borrow();
+            if let Some(ref ds) = st.daemon_status {
+                subtitle_lbl.set_text(&format!(
+                    "{} • {}×{} @ {}Hz • Active: {}",
+                    ds.physical_connector,
+                    ds.physical_width,
+                    ds.physical_height,
+                    ds.physical_refresh_hz,
+                    ds.active_layout
+                ));
+            } else {
+                subtitle_lbl.set_text("Daemon offline (draft mode)");
+            }
+
+            let inst = systemd::InstallationStatus::probe();
+            let active_svc = systemd::query_presenter_service().ok();
+            let perm_running = active_svc
+                .as_ref()
+                .map(|s| s.unit_name == systemd::PROD_UNIT && s.active_state == "active")
+                .unwrap_or(false);
+            let test_running = active_svc
+                .as_ref()
+                .map(|s| s.unit_name == systemd::TEST_UNIT && s.active_state == "active")
+                .unwrap_or(false);
+            let perm_enabled = inst.unit_file_state == "enabled";
+
+            // Only show the Try Safely section when permanent mode is NOT running or enabled.
+            test_section_box.set_visible(!perm_running && !perm_enabled);
+            test_title_lbl.set_text(if test_running {
+                "Non-Persistent Session Test — Active (RAM-only)"
+            } else {
+                "Non-Persistent Session Test — Inactive"
+            });
+
+            // Service Lifecycle strictly reflects the permanent `vmon-presenter.service`.
+            svc_title_lbl.set_text(systemd::PROD_UNIT);
+            svc_controls.set_sensitive(inst.units_installed);
+            boot_controls.set_sensitive(inst.units_installed);
+            if !inst.units_installed {
+                svc_sub_lbl.set_text(
+                    "Not installed yet. Use 'Install Permanently' below after testing.",
+                );
+            } else if perm_running {
+                svc_sub_lbl.set_text(&format!(
+                    "Active (running) • System config: {}",
+                    systemd::SYSTEM_CONFIG_PATH
+                ));
+            } else {
+                svc_sub_lbl.set_text(&format!(
+                    "Installed (inactive) • System config: {}",
+                    systemd::SYSTEM_CONFIG_PATH
+                ));
+            }
+
+            boot_sub_lbl.set_text(&format!("Boot state: {}", inst.unit_file_state));
+            lbl_units_status.set_text(if inst.units_installed {
+                "Installed"
+            } else {
+                "Not installed"
+            });
+            lbl_udev_status.set_text(if inst.udev_permanent {
+                "Installed"
+            } else if inst.udev_ram_only {
+                "RAM-only (test)"
+            } else {
+                "Not installed"
+            });
+            lbl_bins_status.set_text(
+                if inst.binaries_installed && inst.system_config_installed {
+                    "Installed"
+                } else if inst.binaries_installed {
+                    "Binaries only"
+                } else {
+                    "Not installed"
+                },
+            );
+            lbl_kmod_status.set_text(
+                if inst.hermes_module_installed && inst.hermes_module_loaded {
+                    "Installed (DKMS) & Loaded"
+                } else if inst.hermes_module_installed {
+                    "Installed (DKMS)"
+                } else if inst.hermes_module_loaded {
+                    "Loaded in RAM only (not persistent)"
+                } else {
+                    "Not installed"
+                },
+            );
+
+            // Rebuild layouts list in left sidebar (in custom layout_order, with drag-and-drop)
+            rebuilding_sidebar.set(true);
+            while let Some(child) = layouts_sidebar_list.first_child() {
+                layouts_sidebar_list.remove(&child);
+            }
+            let mut selected_row: Option<ListBoxRow> = None;
+            for name in &st.layout_order {
+                let Some(prof) = st.preset_profiles.get(name) else {
+                    continue;
+                };
+                let is_active = *name == st.active_layout;
+                let row_box = GtkBox::new(Orientation::Horizontal, 8);
+                row_box.set_margin_top(8);
+                row_box.set_margin_bottom(8);
+                row_box.set_margin_start(10);
+                row_box.set_margin_end(10);
+
+                row_box.append(&Image::from_icon_name("video-display-symbolic"));
+
+                let text_col = GtkBox::new(Orientation::Vertical, 1);
+                text_col.set_hexpand(true);
+                let name_lbl = Label::new(Some(name));
+                name_lbl.set_halign(Align::Start);
+                name_lbl.add_css_class("row-title");
+                let count_lbl = Label::new(Some(&format!(
+                    "{} monitor{}",
+                    prof.monitors.len(),
+                    if prof.monitors.len() == 1 { "" } else { "s" }
+                )));
+                count_lbl.set_halign(Align::Start);
+                count_lbl.add_css_class("dim-label");
+                count_lbl.add_css_class("caption");
+                text_col.append(&name_lbl);
+                text_col.append(&count_lbl);
+                row_box.append(&text_col);
+
+                if is_active {
+                    let badge = Label::new(Some("Active"));
+                    badge.add_css_class("active-pill");
+                    badge.set_valign(Align::Center);
+                    row_box.append(&badge);
+                }
+
+                let row = ListBoxRow::new();
+                row.set_widget_name(name);
+                row.set_child(Some(&row_box));
+
+                // Drag source: drag this layout row
+                let drag_src = DragSource::new();
+                drag_src.set_actions(DragAction::MOVE);
+                let drag_name = name.clone();
+                drag_src.connect_prepare(move |_src, _x, _y| {
+                    Some(ContentProvider::for_value(&drag_name.to_value()))
+                });
+                row.add_controller(drag_src);
+
+                // Drop target: drop another layout row onto this row to reorder
+                let drop_tgt = DropTarget::new(glib::Type::STRING, DragAction::MOVE);
+                let target_name = name.clone();
+                let st_drop = Rc::clone(&state);
+                let sync_drop = Rc::clone(&sync_slot_inner);
+                drop_tgt.connect_drop(move |_tgt, val, _x, _y| {
+                    if let Ok(from_name) = val.get::<String>() {
+                        let moved = st_drop.borrow_mut().reorder_layout(&from_name, &target_name);
+                        if moved {
+                            if let Some(f) = sync_drop.borrow().as_ref().cloned() {
+                                f();
+                            }
+                            return true;
+                        }
+                    }
+                    false
+                });
+                row.add_controller(drop_tgt);
+
+                layouts_sidebar_list.append(&row);
+
+                if *name == st.editing_layout {
+                    selected_row = Some(row);
+                }
+            }
+            if let Some(row) = selected_row {
+                layouts_sidebar_list.select_row(Some(&row));
+            }
+            rebuilding_sidebar.set(false);
+
+            populate_inspector(&st);
+            canvas.queue_draw();
+        })
+    };
+    *sync_slot.borrow_mut() = Some(Rc::clone(&sync_ui));
+
+    // Sidebar Up / Down reorder buttons
+    {
+        let state = Rc::clone(&state);
+        let sync_ui = Rc::clone(&sync_ui);
+        btn_move_up.connect_clicked(move |_| {
+            if state.borrow_mut().move_editing_layout(-1) {
+                sync_ui();
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let sync_ui = Rc::clone(&sync_ui);
+        btn_move_down.connect_clicked(move |_| {
+            if state.borrow_mut().move_editing_layout(1) {
+                sync_ui();
+            }
+        });
+    }
+
+    // Sidebar: selecting a layout opens its Display Arrangement editor on the right
+    {
+        let state = Rc::clone(&state);
+        let rebuilding_sidebar = Rc::clone(&rebuilding_sidebar);
+        let populate_inspector = Rc::clone(&populate_inspector);
+        let system_sidebar_list = system_sidebar_list.clone();
+        let stack = stack.clone();
+        let canvas = canvas.clone();
+        layouts_sidebar_list.connect_row_selected(move |_list, maybe_row| {
+            if rebuilding_sidebar.get() {
+                return;
+            }
+            let Some(row) = maybe_row else {
+                return;
+            };
+            system_sidebar_list.unselect_all();
+            let name = row.widget_name().to_string();
+            let mut st = state.borrow_mut();
+            if let Some(prof) = st.preset_profiles.get(&name).cloned() {
+                st.editing_layout = name;
+                st.draft_monitors = prof.monitors;
+                st.selected_idx = if st.draft_monitors.is_empty() {
+                    None
+                } else {
+                    Some(0)
+                };
+                st.dirty = true;
+                populate_inspector(&st);
+                canvas.queue_draw();
+            }
+            stack.set_visible_child_name("displays");
+        });
+    }
+
+    // Sidebar: selecting "Daemon & System" switches right pane to system settings
+    {
+        let layouts_sidebar_list = layouts_sidebar_list.clone();
+        let rebuilding_sidebar = Rc::clone(&rebuilding_sidebar);
+        let stack = stack.clone();
+        system_sidebar_list.connect_row_selected(move |_list, maybe_row| {
+            if rebuilding_sidebar.get() || maybe_row.is_none() {
+                return;
+            }
+            rebuilding_sidebar.set(true);
+            layouts_sidebar_list.unselect_all();
+            rebuilding_sidebar.set(false);
+            stack.set_visible_child_name("system");
+        });
+    }
+
+    // Sidebar "+" button: create a brand-new layout starting with a single full-screen virtual monitor
+    {
+        let state = Rc::clone(&state);
+        let sync_ui = Rc::clone(&sync_ui);
+        let system_sidebar_list = system_sidebar_list.clone();
+        let stack = stack.clone();
+        btn_new_layout.connect_clicked(move |_| {
+            {
+                let mut st = state.borrow_mut();
+                let new_name = st.next_new_layout_name();
+                let single_mon = VirtualMonitorRect {
+                    name: "main".to_string(),
+                    x: 0,
+                    y: 0,
+                    width: st.phys_width,
+                    height: st.phys_height,
+                    refresh_hz: 0,
+                };
+                let prof = LayoutProfile {
+                    description: "Custom layout".to_string(),
+                    monitors: vec![single_mon.clone()],
+                };
+                st.preset_profiles.insert(new_name.clone(), prof);
+                st.layout_order.push(new_name.clone());
+                st.editing_layout = new_name;
+                st.draft_monitors = vec![single_mon];
+                st.selected_idx = Some(0);
+                st.dirty = true;
+            }
+            system_sidebar_list.unselect_all();
+            stack.set_visible_child_name("displays");
+            sync_ui();
+        });
+    }
+
+    // Live-commit helper when user edits monitor Name / X / Y / Width / Height
+    let commit_inspector_edit: Rc<dyn Fn()> = {
+        let state = Rc::clone(&state);
+        let updating_inputs = Rc::clone(&updating_inputs);
+        let populate_inspector = Rc::clone(&populate_inspector);
+        let canvas_ref = canvas.clone();
+        let entry_name = entry_name.clone();
+        let spin_x = spin_x.clone();
+        let spin_y = spin_y.clone();
+        let spin_w = spin_w.clone();
+        let spin_h = spin_h.clone();
+        Rc::new(move || {
+            if updating_inputs.get() {
+                return;
+            }
+            let mut st = state.borrow_mut();
+            let Some(idx) = st.selected_idx else {
+                return;
+            };
+            let (pw, ph) = (st.phys_width, st.phys_height);
+            if let Some(mon) = st.draft_monitors.get_mut(idx) {
+                mon.name = entry_name.text().trim().to_string();
+                mon.x = spin_x.value() as u32;
+                mon.y = spin_y.value() as u32;
+                mon.width = spin_w.value() as u32;
+                mon.height = spin_h.value() as u32;
+                clamp_to_physical(mon, pw, ph);
+            }
+            // Trim exact overlapped pixels from any neighbor pane this monitor ate into.
+            resolve_overlaps(&mut st.draft_monitors, idx, pw, ph);
+            let editing = st.editing_layout.clone();
+            let mons = st.draft_monitors.clone();
+            if let Some(prof) = st.preset_profiles.get_mut(&editing) {
+                prof.monitors = mons;
+            }
+            st.dirty = true;
+            populate_inspector(&st);
+            canvas_ref.queue_draw();
+        })
+    };
+
+    // Per-row rollback reset handlers
+    {
+        let state = Rc::clone(&state);
+        let sync_ui = Rc::clone(&sync_ui);
+        btn_reset_layout.connect_clicked(move |_| {
+            {
+                let mut st = state.borrow_mut();
+                let editing = st.editing_layout.clone();
+                if let Some(saved) = st.saved_profiles.get(&editing).cloned() {
+                    st.draft_monitors = saved.monitors.clone();
+                    st.preset_profiles.insert(editing, saved);
+                    st.selected_idx = if st.draft_monitors.is_empty() {
+                        None
+                    } else {
+                        Some(0)
+                    };
+                    st.dirty = false;
+                }
+            }
+            sync_ui();
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let populate_inspector = Rc::clone(&populate_inspector);
+        let canvas_ref = canvas.clone();
+        btn_reset_name.connect_clicked(move |_| {
+            let mut st = state.borrow_mut();
+            let editing = st.editing_layout.clone();
+            let Some(idx) = st.selected_idx else { return };
+            let saved_name = st
+                .saved_profiles
+                .get(&editing)
+                .and_then(|p| p.monitors.get(idx))
+                .map(|m| m.name.clone());
+            if let Some(name) = saved_name {
+                if let Some(mon) = st.draft_monitors.get_mut(idx) {
+                    mon.name = name;
+                }
+                let mons = st.draft_monitors.clone();
+                if let Some(prof) = st.preset_profiles.get_mut(&editing) {
+                    prof.monitors = mons;
+                }
+                populate_inspector(&st);
+                canvas_ref.queue_draw();
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let populate_inspector = Rc::clone(&populate_inspector);
+        let canvas_ref = canvas.clone();
+        btn_reset_pos.connect_clicked(move |_| {
+            let mut st = state.borrow_mut();
+            let editing = st.editing_layout.clone();
+            let Some(idx) = st.selected_idx else { return };
+            let saved_xy = st
+                .saved_profiles
+                .get(&editing)
+                .and_then(|p| p.monitors.get(idx))
+                .map(|m| (m.x, m.y));
+            if let Some((x, y)) = saved_xy {
+                let (pw, ph) = (st.phys_width, st.phys_height);
+                if let Some(mon) = st.draft_monitors.get_mut(idx) {
+                    mon.x = x;
+                    mon.y = y;
+                }
+                resolve_overlaps(&mut st.draft_monitors, idx, pw, ph);
+                let mons = st.draft_monitors.clone();
+                if let Some(prof) = st.preset_profiles.get_mut(&editing) {
+                    prof.monitors = mons;
+                }
+                populate_inspector(&st);
+                canvas_ref.queue_draw();
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let populate_inspector = Rc::clone(&populate_inspector);
+        let canvas_ref = canvas.clone();
+        btn_reset_size.connect_clicked(move |_| {
+            let mut st = state.borrow_mut();
+            let editing = st.editing_layout.clone();
+            let Some(idx) = st.selected_idx else { return };
+            let saved_wh = st
+                .saved_profiles
+                .get(&editing)
+                .and_then(|p| p.monitors.get(idx))
+                .map(|m| (m.width, m.height));
+            if let Some((w, h)) = saved_wh {
+                let (pw, ph) = (st.phys_width, st.phys_height);
+                if let Some(mon) = st.draft_monitors.get_mut(idx) {
+                    mon.width = w;
+                    mon.height = h;
+                }
+                resolve_overlaps(&mut st.draft_monitors, idx, pw, ph);
+                let mons = st.draft_monitors.clone();
+                if let Some(prof) = st.preset_profiles.get_mut(&editing) {
+                    prof.monitors = mons;
+                }
+                populate_inspector(&st);
+                canvas_ref.queue_draw();
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let populate_inspector = Rc::clone(&populate_inspector);
+        let canvas_ref = canvas.clone();
+        btn_reset_aspect.connect_clicked(move |_| {
+            let mut st = state.borrow_mut();
+            let editing = st.editing_layout.clone();
+            let Some(idx) = st.selected_idx else { return };
+            let saved_rect = st
+                .saved_profiles
+                .get(&editing)
+                .and_then(|p| p.monitors.get(idx))
+                .cloned();
+            if let Some(saved) = saved_rect {
+                let (pw, ph) = (st.phys_width, st.phys_height);
+                if let Some(mon) = st.draft_monitors.get_mut(idx) {
+                    mon.x = saved.x;
+                    mon.y = saved.y;
+                    mon.width = saved.width;
+                    mon.height = saved.height;
+                }
+                resolve_overlaps(&mut st.draft_monitors, idx, pw, ph);
+                let mons = st.draft_monitors.clone();
+                if let Some(prof) = st.preset_profiles.get_mut(&editing) {
+                    prof.monitors = mons;
+                }
+                populate_inspector(&st);
+                canvas_ref.queue_draw();
+            }
+        });
+    }
+    {
+        let ratio_scale = ratio_scale.clone();
+        btn_reset_ratio.connect_clicked(move |_| {
+            ratio_scale.set_value(50.0);
+        });
+    }
+
+    // Name editing: update monitor name & canvas directly without calling entry_name.set_text()
+    {
+        let state = Rc::clone(&state);
+        let updating_inputs = Rc::clone(&updating_inputs);
+        let canvas_ref = canvas.clone();
+        entry_name.connect_changed(move |entry| {
+            if updating_inputs.get() {
+                return;
+            }
+            let mut st = state.borrow_mut();
+            let Some(idx) = st.selected_idx else { return };
+            if let Some(mon) = st.draft_monitors.get_mut(idx) {
+                mon.name = entry.text().trim().to_string();
+            }
+            let editing = st.editing_layout.clone();
+            let mons = st.draft_monitors.clone();
+            if let Some(prof) = st.preset_profiles.get_mut(&editing) {
+                prof.monitors = mons;
+            }
+            st.dirty = true;
+            canvas_ref.queue_draw();
+        });
+    }
+    for spin in [&spin_x, &spin_y, &spin_w, &spin_h] {
+        let cb = Rc::clone(&commit_inspector_edit);
+        spin.connect_value_changed(move |_| cb());
+    }
+
+    // Ratio slider label update
+    {
+        let ratio_val_lbl = ratio_val_lbl.clone();
+        ratio_scale.connect_value_changed(move |s| {
+            ratio_val_lbl.set_text(&format!("{:.0}%", s.value()));
+        });
+    }
+
+    // Canvas drawing
+    {
+        let state = Rc::clone(&state);
+        canvas.set_draw_func(move |_area, cr, width, height| {
+            let st = state.borrow();
+            draw_layout_canvas(cr, width as f64, height as f64, &st);
+        });
+    }
+
+    // Canvas click-to-select monitor
+    {
+        let state = Rc::clone(&state);
+        let populate_inspector = Rc::clone(&populate_inspector);
+        let canvas_ref = canvas.clone();
+        let click = GestureClick::new();
+        click.connect_pressed(move |_gesture, _n, click_x, click_y| {
+            let w = canvas_ref.width() as f64;
+            let h = canvas_ref.height() as f64;
+            let hit = {
+                let st = state.borrow();
+                hit_test_canvas(w, h, click_x, click_y, &st)
+            };
+            if let Some(idx) = hit {
+                let mut st = state.borrow_mut();
+                st.selected_idx = Some(idx);
+                populate_inspector(&st);
+                canvas_ref.queue_draw();
+            }
+        });
+        canvas.add_controller(click);
+    }
+
+    // Refresh & Reload buttons
+    {
+        let state = Rc::clone(&state);
+        let sync_ui = Rc::clone(&sync_ui);
+        refresh_btn.connect_clicked(move |_| {
+            {
+                let mut st = state.borrow_mut();
+                st.dirty = false;
+                st.refresh_from_daemon();
+            }
+            sync_ui();
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let sync_ui = Rc::clone(&sync_ui);
+        reload_btn.connect_clicked(move |_| {
+            let _ = state.borrow().client.reload_config();
+            {
+                let mut st = state.borrow_mut();
+                st.dirty = false;
+                st.refresh_from_daemon();
+            }
+            sync_ui();
+        });
+    }
+
+    // Split Top/Bottom and Left/Right buttons
+    for (btn, dir) in [
+        (btn_split_h.clone(), SplitDirection::Horizontal),
+        (btn_split_v.clone(), SplitDirection::Vertical),
+    ] {
+        let state = Rc::clone(&state);
+        let sync_ui = Rc::clone(&sync_ui);
+        let ratio_scale = ratio_scale.clone();
+        btn.connect_clicked(move |_| {
+            let ratio = (ratio_scale.value() / 100.0) as f32;
+            let mut st = state.borrow_mut();
+            let Some(idx) = st.selected_idx else {
+                return;
+            };
+            let target = idx.to_string();
+            if let Ok((_, next_monitors)) =
+                split_monitor_in_list(&st.draft_monitors, &target, dir, ratio)
+            {
+                st.draft_monitors = next_monitors.clone();
+                let editing = st.editing_layout.clone();
+                if let Some(prof) = st.preset_profiles.get_mut(&editing) {
+                    prof.monitors = next_monitors;
+                }
+                st.dirty = true;
+                drop(st);
+                sync_ui();
+            }
+        });
+    }
+
+    // Aspect ratio quick-resize pills
+    for (btn, aw, ah) in aspect_buttons {
+        let state = Rc::clone(&state);
+        let populate_inspector = Rc::clone(&populate_inspector);
+        let canvas_ref = canvas.clone();
+        let toggle_lock_h = toggle_lock_h.clone();
+        btn.connect_clicked(move |_| {
+            let lock = if toggle_lock_h.is_active() {
+                AspectLock::Height
+            } else {
+                AspectLock::Width
+            };
+            let mut st = state.borrow_mut();
+            let Some(idx) = st.selected_idx else {
+                return;
+            };
+            let (pw, ph) = (st.phys_width, st.phys_height);
+            if let Some(mon) = st.draft_monitors.get_mut(idx) {
+                resize_to_aspect(mon, aw, ah, lock, pw, ph);
+            }
+            resolve_overlaps(&mut st.draft_monitors, idx, pw, ph);
+            let editing = st.editing_layout.clone();
+            let mons = st.draft_monitors.clone();
+            if let Some(prof) = st.preset_profiles.get_mut(&editing) {
+                prof.monitors = mons;
+            }
+            st.dirty = true;
+            populate_inspector(&st);
+            canvas_ref.queue_draw();
+        });
+    }
+
+    // Add / Remove monitor
+    {
+        let state = Rc::clone(&state);
+        let sync_ui = Rc::clone(&sync_ui);
+        btn_add_mon.connect_clicked(move |_| {
+            {
+                let mut st = state.borrow_mut();
+                let n = st.draft_monitors.len();
+                let mut mon = VirtualMonitorRect {
+                    name: format!("mon-{n}"),
+                    x: 0,
+                    y: 0,
+                    width: (st.phys_width / 2).max(64),
+                    height: st.phys_height.max(64),
+                    refresh_hz: 0,
+                };
+                clamp_to_physical(&mut mon, st.phys_width, st.phys_height);
+                st.draft_monitors.push(mon);
+                let editing = st.editing_layout.clone();
+                let mons = st.draft_monitors.clone();
+                if let Some(prof) = st.preset_profiles.get_mut(&editing) {
+                    prof.monitors = mons;
+                }
+                st.selected_idx = Some(n);
+                st.dirty = true;
+            }
+            sync_ui();
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let sync_ui = Rc::clone(&sync_ui);
+        btn_del_mon.connect_clicked(move |_| {
+            {
+                let mut st = state.borrow_mut();
+                if st.draft_monitors.len() <= 1 {
+                    return;
+                }
+                if let Some(idx) = st.selected_idx {
+                    if idx < st.draft_monitors.len() {
+                        st.draft_monitors.remove(idx);
+                        let editing = st.editing_layout.clone();
+                        let mons = st.draft_monitors.clone();
+                        if let Some(prof) = st.preset_profiles.get_mut(&editing) {
+                            prof.monitors = mons;
+                        }
+                        st.selected_idx = Some(idx.saturating_sub(1));
+                        st.dirty = true;
+                    }
+                }
+            }
+            sync_ui();
+        });
+    }
+
+    // Save layout profile to per-user XDG config (~/.config/vmon/config.toml) with zero root needed
+    {
+        let state = Rc::clone(&state);
+        let sync_ui = Rc::clone(&sync_ui);
+        let entry_layout_name = entry_layout_name.clone();
+        let subtitle_lbl = subtitle_lbl.clone();
+        btn_save_layout.connect_clicked(move |_| {
+            let new_name = entry_layout_name.text().trim().to_string();
+            if new_name.is_empty() {
+                subtitle_lbl.set_text("Layout name cannot be empty.");
+                return;
+            }
+            let (read_path, old_name, monitors) = {
+                let st = state.borrow();
+                (
+                    st.config_path.clone(),
+                    st.editing_layout.clone(),
+                    st.draft_monitors.clone(),
+                )
+            };
+            // Always persist user edits into $XDG_CONFIG_HOME/vmon/config.toml when non-root
+            let write_path = if !systemd::is_root() {
+                VmonConfig::user_config_path().unwrap_or_else(|| read_path.clone())
+            } else {
+                read_path.clone()
+            };
+            let base_cfg = VmonConfig::from_file(&write_path)
+                .or_else(|_| VmonConfig::from_file(&read_path));
+            match base_cfg {
+                Ok(mut cfg) => {
+                    if old_name != new_name && old_name != cfg.default_layout {
+                        cfg.layouts.remove(&old_name);
+                    }
+                    let saved_prof = LayoutProfile {
+                        description: format!("{} monitors", monitors.len()),
+                        monitors: monitors.clone(),
+                    };
+                    cfg.layouts.insert(new_name.clone(), saved_prof.clone());
+                    let mut order = state.borrow().layout_order.clone();
+                    if old_name != new_name {
+                        for item in &mut order {
+                            if *item == old_name {
+                                *item = new_name.clone();
+                            }
+                        }
+                    }
+                    if !order.contains(&new_name) {
+                        order.push(new_name.clone());
+                    }
+                    cfg.layout_order = order.clone();
+                    match cfg.save_to_file(&write_path) {
+                        Ok(()) => {
+                            let _ = state.borrow().client.reload_config();
+                            {
+                                let mut st = state.borrow_mut();
+                                st.config_path = write_path.clone();
+                                if old_name != new_name {
+                                    st.preset_profiles.remove(&old_name);
+                                    st.saved_profiles.remove(&old_name);
+                                }
+                                st.preset_profiles
+                                    .insert(new_name.clone(), saved_prof.clone());
+                                st.saved_profiles.insert(new_name.clone(), saved_prof);
+                                st.layout_order = order;
+                                st.sync_layout_order();
+                                st.editing_layout = new_name.clone();
+                                st.draft_monitors = monitors;
+                                st.dirty = false;
+                            }
+                            sync_ui();
+                            subtitle_lbl.set_text(&format!(
+                                "Saved '{new_name}' to {}",
+                                write_path.display()
+                            ));
+                        }
+                        Err(e) => subtitle_lbl.set_text(&format!("Save failed: {e}")),
+                    }
+                }
+                Err(e) => subtitle_lbl.set_text(&format!("Failed reading config: {e}")),
+            }
+        });
+    }
+
+    // Delete layout profile from user config & sidebar
+    {
+        let state = Rc::clone(&state);
+        let sync_ui = Rc::clone(&sync_ui);
+        let subtitle_lbl = subtitle_lbl.clone();
+        btn_delete_layout.connect_clicked(move |_| {
+            let (read_path, target_name, total_layouts) = {
+                let st = state.borrow();
+                (
+                    st.config_path.clone(),
+                    st.editing_layout.clone(),
+                    st.preset_profiles.len(),
+                )
+            };
+            if total_layouts <= 1 {
+                subtitle_lbl.set_text("Cannot delete the last remaining layout.");
+                return;
+            }
+
+            let write_path = if !systemd::is_root() {
+                VmonConfig::user_config_path().unwrap_or_else(|| read_path.clone())
+            } else {
+                read_path.clone()
+            };
+
+            let base_cfg = VmonConfig::from_file(&write_path)
+                .or_else(|_| VmonConfig::from_file(&read_path));
+            if let Ok(mut cfg) = base_cfg {
+                if cfg.layouts.contains_key(&target_name) {
+                    if target_name == cfg.default_layout {
+                        // Promote another remaining layout to default_layout if deleting the default
+                        if let Some(next_def) = cfg
+                            .ordered_layout_names()
+                            .into_iter()
+                            .find(|n| n != &target_name)
+                        {
+                            cfg.default_layout = next_def;
+                        } else {
+                            subtitle_lbl.set_text("Cannot delete the last remaining layout.");
+                            return;
+                        }
+                    }
+                    cfg.layouts.remove(&target_name);
+                    cfg.layout_order.retain(|n| n != &target_name);
+                    if let Err(e) = cfg.save_to_file(&write_path) {
+                        subtitle_lbl.set_text(&format!("Delete failed: {e}"));
+                        return;
+                    }
+                    let _ = state.borrow().client.reload_config();
+                }
+            }
+
+            {
+                let mut st = state.borrow_mut();
+                st.config_path = write_path;
+                st.preset_profiles.remove(&target_name);
+                st.saved_profiles.remove(&target_name);
+                st.layout_order.retain(|n| n != &target_name);
+                st.sync_layout_order();
+                if let Some(next_name) = st.layout_order.first().cloned() {
+                    if let Some(prof) = st.preset_profiles.get(&next_name).cloned() {
+                        st.editing_layout = next_name;
+                        st.draft_monitors = prof.monitors;
+                        st.selected_idx = if st.draft_monitors.is_empty() {
+                            None
+                        } else {
+                            Some(0)
+                        };
+                    }
+                }
+                st.dirty = false;
+            }
+            sync_ui();
+            subtitle_lbl.set_text(&format!("Deleted layout '{target_name}'."));
+        });
+    }
+
+    // Apply live button (HeaderBar primary button): activates the currently edited layout
+    {
+        let state = Rc::clone(&state);
+        let sync_ui = Rc::clone(&sync_ui);
+        let subtitle_lbl = subtitle_lbl.clone();
+        btn_apply_live.connect_clicked(move |_| {
+            let (layout_name, monitors) = {
+                let st = state.borrow();
+                (st.editing_layout.clone(), st.draft_monitors.clone())
+            };
+            let res = state
+                .borrow()
+                .client
+                .set_layout(&layout_name)
+                .or_else(|_| state.borrow().client.apply_custom(monitors.clone()));
+            match res {
+                Ok(_) => {
+                    {
+                        let mut st = state.borrow_mut();
+                        st.dirty = false;
+                        st.refresh_from_daemon();
+                    }
+                    sync_ui();
+                }
+                Err(e) => subtitle_lbl.set_text(&format!("Apply failed: {e}")),
+            }
+        });
+    }
+
+    // RAM-Only Test Mode Start / Stop buttons (detached via pkexec when non-root)
+    {
+        let state = Rc::clone(&state);
+        let test_sub_lbl = test_sub_lbl.clone();
+        btn_test_start.connect_clicked(move |_| {
+            let cfg_path = state.borrow().config_path.clone();
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                .unwrap_or_else(|| PathBuf::from("."));
+            let res = if systemd::is_root() {
+                systemd::start_ram_test(&exe_dir, &cfg_path)
+            } else {
+                let dir_str = exe_dir.to_string_lossy().to_string();
+                let cfg_str = cfg_path.to_string_lossy().to_string();
+                systemd::spawn_self_privileged_detached(&[
+                    "--privileged-test-start",
+                    &dir_str,
+                    &cfg_str,
+                ])
+            };
+            match res {
+                Ok(msg) => test_sub_lbl.set_text(&msg),
+                Err(e) => test_sub_lbl.set_text(&format!("Failed to start test mode: {e}")),
+            }
+        });
+    }
+    {
+        let test_sub_lbl = test_sub_lbl.clone();
+        btn_test_stop.connect_clicked(move |_| {
+            let res = if systemd::is_root() {
+                systemd::stop_ram_test()
+            } else {
+                systemd::spawn_self_privileged_detached(&["--privileged-test-stop"])
+            };
+            match res {
+                Ok(msg) => test_sub_lbl.set_text(&msg),
+                Err(e) => test_sub_lbl.set_text(&format!("Failed to stop test mode: {e}")),
+            }
+        });
+    }
+
+    // Permanent Service D-Bus buttons (strictly target vmon-presenter.service; Polkit auth only when required)
+    for (btn, action) in [
+        (btn_svc_start, "start"),
+        (btn_svc_restart, "restart"),
+        (btn_svc_stop, "stop"),
+    ] {
+        let state = Rc::clone(&state);
+        let sync_ui = Rc::clone(&sync_ui);
+        let svc_sub_lbl = svc_sub_lbl.clone();
+        btn.connect_clicked(move |_| match systemd::control_unit(systemd::PROD_UNIT, action) {
+            Ok(msg) => {
+                svc_sub_lbl.set_text(&msg);
+                let st_ref = Rc::clone(&state);
+                let sync_ref = Rc::clone(&sync_ui);
+                glib::timeout_add_local_once(std::time::Duration::from_millis(600), move || {
+                    st_ref.borrow_mut().refresh_from_daemon();
+                    sync_ref();
+                });
+            }
+            Err(e) => svc_sub_lbl.set_text(&format!("Service {action} failed: {e}")),
+        });
+    }
+
+    // Boot Enable / Disable + Daemon Reload (pure D-Bus + Polkit)
+    {
+        let sync_ui = Rc::clone(&sync_ui);
+        let boot_sub_lbl = boot_sub_lbl.clone();
+        btn_boot_enable.connect_clicked(move |_| match systemd::enable_unit(systemd::PROD_UNIT) {
+            Ok(msg) => {
+                sync_ui();
+                boot_sub_lbl.set_text(&msg);
+            }
+            Err(e) => boot_sub_lbl.set_text(&format!("Enable failed: {e}")),
+        });
+    }
+    {
+        let sync_ui = Rc::clone(&sync_ui);
+        let boot_sub_lbl = boot_sub_lbl.clone();
+        btn_boot_disable.connect_clicked(
+            move |_| match systemd::disable_unit(systemd::PROD_UNIT) {
+                Ok(msg) => {
+                    sync_ui();
+                    boot_sub_lbl.set_text(&msg);
+                }
+                Err(e) => boot_sub_lbl.set_text(&format!("Disable failed: {e}")),
+            },
+        );
+    }
+    {
+        let sync_ui = Rc::clone(&sync_ui);
+        let boot_sub_lbl = boot_sub_lbl.clone();
+        btn_daemon_reload.connect_clicked(move |_| match systemd::reload_daemon() {
+            Ok(msg) => {
+                sync_ui();
+                boot_sub_lbl.set_text(&msg);
+            }
+            Err(e) => boot_sub_lbl.set_text(&format!("Daemon reload failed: {e}")),
+        });
+    }
+
+    // Permanent Install & Uninstall (escalates via pkexec self-invocation only when non-root)
+    {
+        let state = Rc::clone(&state);
+        let sync_ui = Rc::clone(&sync_ui);
+        let install_result_lbl = install_result_lbl.clone();
+        btn_install_perm.connect_clicked(move |_| {
+            let cfg_path = state.borrow().config_path.clone();
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                .unwrap_or_else(|| PathBuf::from("."));
+            let res = if systemd::is_root() {
+                systemd::install_system_files(&exe_dir, Some(&cfg_path), true)
+            } else {
+                let dir_str = exe_dir.to_string_lossy().to_string();
+                let cfg_str = cfg_path.to_string_lossy().to_string();
+                systemd::run_self_privileged(&["--privileged-install", &dir_str, &cfg_str])
+            };
+            match res {
+                Ok(msg) => {
+                    state.borrow_mut().refresh_from_daemon();
+                    sync_ui();
+                    install_result_lbl.set_text(&msg);
+                }
+                Err(e) => install_result_lbl.set_text(&format!("Install failed: {e}")),
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        let sync_ui = Rc::clone(&sync_ui);
+        let install_result_lbl = install_result_lbl.clone();
+        btn_uninstall_perm.connect_clicked(move |_| {
+            let res = if systemd::is_root() {
+                systemd::uninstall_system_files()
+            } else {
+                systemd::run_self_privileged(&["--privileged-uninstall"])
+            };
+            match res {
+                Ok(msg) => {
+                    state.borrow_mut().refresh_from_daemon();
+                    sync_ui();
+                    install_result_lbl.set_text(&msg);
+                }
+                Err(e) => install_result_lbl.set_text(&format!("Uninstall failed: {e}")),
+            }
+        });
+    }
+
+    // Ctrl+S shortcut saves the active layout profile
+    {
+        let btn_save_ref = btn_save_layout.clone();
+        let stack_ref = stack.clone();
+        let key_ctrl = EventControllerKey::new();
+        key_ctrl.connect_key_pressed(move |_ctrl, key, _keycode, mods| {
+            if mods.contains(ModifierType::CONTROL_MASK)
+                && matches!(key, Key::s | Key::S)
+                && stack_ref.visible_child_name().as_deref() == Some("displays")
+            {
+                btn_save_ref.emit_clicked();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(key_ctrl);
+    }
+
+    sync_ui();
+    window.present();
+}
+
+fn compute_canvas_transform(area_w: f64, area_h: f64, st: &AppState) -> (f64, f64, f64) {
+    let pad = 22.0;
+    let avail_w = (area_w - 2.0 * pad).max(1.0);
+    let avail_h = (area_h - 2.0 * pad).max(1.0);
+    let scale = (avail_w / st.phys_width as f64).min(avail_h / st.phys_height as f64);
+    let drawn_w = st.phys_width as f64 * scale;
+    let drawn_h = st.phys_height as f64 * scale;
+    let ox = (area_w - drawn_w) * 0.5;
+    let oy = (area_h - drawn_h) * 0.5;
+    (ox, oy, scale)
+}
+
+fn hit_test_canvas(area_w: f64, area_h: f64, cx: f64, cy: f64, st: &AppState) -> Option<usize> {
+    let (ox, oy, scale) = compute_canvas_transform(area_w, area_h, st);
+    for (i, m) in st.draft_monitors.iter().enumerate() {
+        let rx = ox + m.x as f64 * scale;
+        let ry = oy + m.y as f64 * scale;
+        let rw = m.width as f64 * scale;
+        let rh = m.height as f64 * scale;
+        if cx >= rx && cx <= rx + rw && cy >= ry && cy <= ry + rh {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    cr.new_sub_path();
+    cr.arc(x + w - r, y + r, r, -PI / 2.0, 0.0);
+    cr.arc(x + w - r, y + h - r, r, 0.0, PI / 2.0);
+    cr.arc(x + r, y + h - r, r, PI / 2.0, PI);
+    cr.arc(x + r, y + r, r, PI, 3.0 * PI / 2.0);
+    cr.close_path();
+}
+
+fn draw_layout_canvas(cr: &cairo::Context, area_w: f64, area_h: f64, st: &AppState) {
+    let (ox, oy, scale) = compute_canvas_transform(area_w, area_h, st);
+    let pw = st.phys_width as f64 * scale;
+    let ph = st.phys_height as f64 * scale;
+
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.14);
+    let _ = cr.paint();
+
+    rounded_rect(cr, ox - 3.0, oy - 3.0, pw + 6.0, ph + 6.0, 10.0);
+    cr.set_source_rgba(0.14, 0.15, 0.18, 0.95);
+    let _ = cr.fill_preserve();
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.16);
+    cr.set_line_width(1.5);
+    let _ = cr.stroke();
+
+    for (i, m) in st.draft_monitors.iter().enumerate() {
+        let rx = ox + m.x as f64 * scale + 3.0;
+        let ry = oy + m.y as f64 * scale + 3.0;
+        let rw = (m.width as f64 * scale - 6.0).max(8.0);
+        let rh = (m.height as f64 * scale - 6.0).max(8.0);
+        let is_selected = st.selected_idx == Some(i);
+
+        rounded_rect(cr, rx, ry, rw, rh, 8.0);
+        if is_selected {
+            cr.set_source_rgba(0.208, 0.518, 0.894, 0.88);
+        } else {
+            cr.set_source_rgba(0.26, 0.28, 0.33, 0.92);
+        }
+        let _ = cr.fill_preserve();
+
+        if is_selected {
+            cr.set_source_rgba(0.60, 0.78, 1.0, 0.95);
+            cr.set_line_width(2.0);
+        } else {
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.20);
+            cr.set_line_width(1.0);
+        }
+        let _ = cr.stroke();
+
+        let _ = cr.save();
+        rounded_rect(cr, rx, ry, rw, rh, 8.0);
+        cr.clip();
+
+        let cx = rx + rw * 0.5;
+        let cy = ry + rh * 0.5;
+
+        let line1 = format!("{}  {}", i + 1, m.name);
+        let line2 = format!("{}×{}", m.width, m.height);
+        let line3 = format_aspect_ratio(m.width, m.height);
+
+        cr.set_source_rgb(1.0, 1.0, 1.0);
+        cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+        cr.set_font_size(14.0);
+        if let Ok(ext) = cr.text_extents(&line1) {
+            cr.move_to(cx - ext.width() * 0.5, cy - 10.0);
+            let _ = cr.show_text(&line1);
+        }
+
+        cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+        cr.set_font_size(12.0);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.90);
+        if let Ok(ext) = cr.text_extents(&line2) {
+            cr.move_to(cx - ext.width() * 0.5, cy + 9.0);
+            let _ = cr.show_text(&line2);
+        }
+
+        cr.set_font_size(11.0);
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.75);
+        if let Ok(ext) = cr.text_extents(&line3) {
+            cr.move_to(cx - ext.width() * 0.5, cy + 25.0);
+            let _ = cr.show_text(&line3);
+        }
+        let _ = cr.restore();
+    }
+}
+
+fn install_css() {
+    let provider = CssProvider::new();
+    provider.load_from_data(
+        "
+        .heading {
+            font-weight: 700;
+            font-size: 13pt;
+        }
+        .sidebar-heading {
+            font-weight: 700;
+            font-size: 9.5pt;
+        }
+        .row-title {
+            font-weight: 500;
+        }
+        .caption {
+            font-size: 9.5pt;
+        }
+        .card {
+            border-radius: 12px;
+            border: 1px solid alpha(currentColor, 0.14);
+            background-color: alpha(currentColor, 0.04);
+        }
+        list.boxed-list {
+            border-radius: 12px;
+            border: 1px solid alpha(currentColor, 0.14);
+        }
+        .sidebar-pane {
+            background-color: alpha(currentColor, 0.03);
+        }
+        .active-pill {
+            font-size: 8.5pt;
+            font-weight: 700;
+            padding: 2px 7px;
+            border-radius: 99px;
+            background-color: alpha(#3584e4, 0.22);
+            color: #62a0ea;
+        }
+        button.pill-btn {
+            padding: 3px 9px;
+            min-height: 24px;
+            font-size: 9.5pt;
+        }
+        ",
+    );
+    if let Some(display) = gtk4::gdk::Display::default() {
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+}

@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 100% RAM-only (non-persistent) live test script for Fedora 45 + GNOME/KDE/Sway.
+# Writes udev rule ONLY to /run/udev/rules.d/ (tmpfs), so a reboot ALWAYS restores stock state.
+#
+# Usage:
+#   sudo ./scripts/test-live-ram.sh start   # Isolates card1 in RAM, starts vmon-presenter, restarts GDM
+#   sudo ./scripts/test-live-ram.sh stop    # Stops vmon-presenter, removes RAM udev rule, restarts GDM
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+KO_PATH="$REPO_DIR/third_party/Hermes-KMS/kernel/hermes-kms/hermes_kms.ko"
+PRESENTER="$REPO_DIR/target/release/vmon-presenter"
+CONFIG="$REPO_DIR/config/default.toml"
+RAM_RULE="/run/udev/rules.d/99-vmon-seat.rules"
+UNIT="vmon-presenter-test.service"
+
+if [[ $EUID -ne 0 ]]; then
+    echo "Run as root: sudo $0 [start|stop]" >&2
+    exit 1
+fi
+
+cmd="${1:-start}"
+
+case "$cmd" in
+    start)
+        if [[ ! -f "$KO_PATH" ]]; then
+            make -C "$REPO_DIR/third_party/Hermes-KMS"
+        fi
+        if [[ ! -x "$PRESENTER" ]]; then
+            echo "Build vmon-presenter first: cargo build --release" >&2
+            exit 1
+        fi
+
+        echo "[1/5] Loading hermes_kms (configfs mode)..."
+        if [[ ! -d /sys/module/hermes_kms ]]; then
+            insmod "$KO_PATH" devices=0 session_devices=0
+        fi
+        mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+
+        echo "[2/5] Installing RAM-only udev rule ($RAM_RULE)..."
+        mkdir -p /run/udev/rules.d
+        cp "$REPO_DIR/packaging/99-vmon-seat.rules" "$RAM_RULE"
+        udevadm control --reload-rules
+        udevadm trigger --subsystem-match=drm
+        udevadm settle
+
+        echo "[3/5] Stopping display-manager to release DRM master on /dev/dri/card1..."
+        systemctl stop display-manager || true
+        # Stop any active kmscon consoles holding card1
+        systemctl stop 'kmsconvt@*.service' || true
+        sleep 1
+
+        echo "[4/5] Starting $UNIT (with auto-restart on failure)..."
+        systemctl stop "$UNIT" 2>/dev/null || true
+        systemctl reset-failed "$UNIT" 2>/dev/null || true
+        systemd-run --unit="$UNIT" --description="vmon-presenter RAM test" \
+            -p Restart=on-failure \
+            -p RestartSec=1 \
+            "$PRESENTER" --config "$CONFIG"
+        sleep 1
+
+        if ! systemctl is-active --quiet "$UNIT"; then
+            echo "ERROR: $UNIT failed to start! Rolling back automatically..." >&2
+            journalctl -u "$UNIT" -n 30 --no-pager >&2 || true
+            rm -f "$RAM_RULE"
+            udevadm control --reload-rules
+            udevadm trigger --subsystem-match=drm
+            systemctl start display-manager
+            exit 1
+        fi
+
+        echo "[5/5] Starting display-manager on virtual monitors..."
+        systemctl start display-manager
+        echo "Done! Log in normally; your desktop will see the split virtual monitors."
+        echo "To revert cleanly without rebooting: sudo $0 stop"
+        ;;
+
+    stop)
+        echo "Stopping $UNIT and restoring native physical display..."
+        systemctl stop display-manager || true
+        systemctl stop "$UNIT" 2>/dev/null || true
+        rm -f "$RAM_RULE"
+        udevadm control --reload-rules
+        udevadm trigger --subsystem-match=drm
+        udevadm settle
+        systemctl start display-manager
+        echo "Restored native display."
+        ;;
+
+    *)
+        echo "Usage: sudo $0 [start|stop]" >&2
+        exit 1
+        ;;
+esac

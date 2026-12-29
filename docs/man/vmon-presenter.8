@@ -1,0 +1,109 @@
+.TH VMON-PRESENTER 8 "December 2026" "vmon 0.1.0" "System Administration"
+.SH NAME
+vmon-presenter \- DE/WM-agnostic Wayland virtual monitor KMS presenter daemon
+.SH SYNOPSIS
+.B vmon-presenter
+.RB [ \-c | \-\-config
+.IR PATH ]
+.RB [ \-l | \-\-layout
+.IR NAME ]
+.RB [ \-\-dry-run ]
+.SH DESCRIPTION
+.B vmon-presenter
+implements software Picture-by-Picture (PBP) at the Linux DRM/KMS layer so that any Wayland compositor (GNOME/Mutter, KDE/KWin, Sway, Hyprland, Niri, COSMIC) or Xorg treats slices of a single physical ultrawide display as independent hardware monitors.
+.PP
+It coordinates three layers:
+.IP 1. 3
+Configures virtual DRM connectors via the stock
+.B hermes_kms
+kernel module (ConfigFS + UAPI v15), which exposes independent outputs with synthesized CVT timings, persistent EDID serials, and optional 10-bit HDR10 advertisement.
+.IP 2. 3
+Captures each virtual monitor's scanout framebuffer and hardware cursor plane zero-copy via
+.B DMA-BUF
+and
+.B sync_file
+fences over the Hermes-KMS render node without taking DRM master on the virtual card.
+.IP 3. 3
+Holds DRM master on the physical display card, composites all active virtual monitors and cropped hardware cursors onto a GBM/EGL/GLES2 scanout surface (10-bit
+.B XRGB2101010
+when HDR is enabled, or 8-bit
+.BR XRGB8888 ),
+and presents at the physical monitor's native refresh rate with dynamic atomic
+.B BT2020_RGB
++
+.B HDR_OUTPUT_METADATA
+passthrough (and automatic sRGB-to-PQ conversion for mixed SDR-in-HDR setups).
+.SH OPTIONS
+.TP
+.BR \-c ", " \-\-config " " \fIPATH\fR
+Path to the TOML configuration file.
+Defaults to
+.IR /etc/vmon/config.toml .
+.TP
+.BR \-l ", " \-\-layout " " \fINAME\fR
+Override the initial layout profile defined in
+.B default_layout
+in the configuration file.
+.TP
+.B \-\-dry-run
+Validate the configuration file and probe the connected physical DRM card, connector, and native mode/refresh rate without acquiring DRM master or creating virtual outputs.
+.SH SYSTEMD & UDEV INTEGRATION
+To prevent desktop compositors and login managers from contesting DRM master on the physical display card,
+.I /etc/udev/rules.d/99-vmon-seat.rules
+removes the physical primary KMS node from
+.B seat0
+while leaving its render node (e.g.\&
+.IR /dev/dri/renderD128 )
+available for 3D offload.
+.PP
+.B vmon-presenter.service
+is ordered
+.B Before=display-manager.service
+and quits Plymouth
+.RB ( "plymouth quit --wait" )
+before claiming DRM master.
+If
+.B vmon-presenter.service
+fails to start,
+.B OnFailure=vmon-fallback.service
+runs
+.I /usr/local/libexec/vmon-fallback.sh
+to disable the udev seat rule and restore native display access automatically.
+.SH SIGNALS
+.TP
+.BR SIGINT ", " SIGTERM
+Gracefully stop the presenter loop, remove the IPC socket, tear down the dynamic Hermes-KMS ConfigFS group if created by this instance, and restore the physical connector's original CRTC state.
+.SH ENVIRONMENT
+.TP
+.B RUST_LOG
+Standard
+.B tracing_subscriber
+log filter (default:
+.BR info ;
+use
+.B debug
+for verbose EGL/DRM diagnostics).
+.SH FILES
+.TP
+.I /etc/vmon/config.toml
+Default system-wide configuration file.
+.TP
+.I /run/vmon/presenter.sock
+Unix domain control socket used by
+.BR vmonctl (1)
+and
+.BR vmon-gui (1).
+.TP
+.I /etc/systemd/system/vmon-presenter.service
+Systemd service unit for boot-time startup.
+.TP
+.I /etc/systemd/system/vmon-fallback.service
+Emergency fallback unit triggered on presenter failure.
+.TP
+.I /etc/udev/rules.d/99-vmon-seat.rules
+Udev rule isolating the physical KMS card from
+.BR seat0 .
+.SH SEE ALSO
+.BR vmon.conf (5),
+.BR vmonctl (1),
+.BR vmon-gui (1)

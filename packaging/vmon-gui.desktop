@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Virtual Monitors
+Comment=Configure software-defined virtual monitors on Wayland
+Exec=/usr/local/bin/vmon-gui
+Icon=video-display
+Terminal=false
+Categories=Settings;HardwareSettings;System;
+Keywords=monitor;display;ultrawide;wayland;split;virtual;

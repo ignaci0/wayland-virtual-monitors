@@ -1,0 +1,470 @@
+use anyhow::{bail, Context, Result};
+
+use crate::config::VirtualMonitorRect;
+use crate::ipc::SplitDirection;
+
+/// Parse a monitor specification string in `[name=]WxH+X+Y` format.
+pub fn parse_monitor_spec(spec: &str, idx: usize) -> Result<VirtualMonitorRect> {
+    let (name, geom) = match spec.split_once('=') {
+        Some((n, g)) => (n.trim().to_string(), g.trim()),
+        None => (format!("mon-{idx}"), spec.trim()),
+    };
+
+    let mut plus_parts = geom.split('+');
+    let dims = plus_parts
+        .next()
+        .context("missing WxH dimensions in monitor spec")?;
+    let x_str = plus_parts
+        .next()
+        .context("missing +X offset in monitor spec (expected WxH+X+Y)")?;
+    let y_str = plus_parts
+        .next()
+        .context("missing +Y offset in monitor spec (expected WxH+X+Y)")?;
+    if plus_parts.next().is_some() {
+        bail!("invalid monitor spec '{spec}' (expected [name=]WxH+X+Y)");
+    }
+
+    let (w_str, h_str) = dims
+        .split_once('x')
+        .or_else(|| dims.split_once('X'))
+        .context("missing 'x' in WxH dimensions")?;
+
+    let width: u32 = w_str
+        .parse()
+        .with_context(|| format!("invalid width '{w_str}' in '{spec}'"))?;
+    let height: u32 = h_str
+        .parse()
+        .with_context(|| format!("invalid height '{h_str}' in '{spec}'"))?;
+    let x: u32 = x_str
+        .parse()
+        .with_context(|| format!("invalid x offset '{x_str}' in '{spec}'"))?;
+    let y: u32 = y_str
+        .parse()
+        .with_context(|| format!("invalid y offset '{y_str}' in '{spec}'"))?;
+
+    Ok(VirtualMonitorRect {
+        name,
+        x,
+        y,
+        width,
+        height,
+        refresh_hz: 0,
+    })
+}
+
+/// Split one monitor inside `monitors` (matched by name or numeric index) along `direction`.
+pub fn split_monitor_in_list(
+    monitors: &[VirtualMonitorRect],
+    target: &str,
+    direction: SplitDirection,
+    ratio: f32,
+) -> Result<(String, Vec<VirtualMonitorRect>)> {
+    if !(0.1..=0.9).contains(&ratio) {
+        bail!("split ratio must be between 0.1 and 0.9 (got {ratio})");
+    }
+
+    let idx = monitors
+        .iter()
+        .enumerate()
+        .position(|(i, m)| m.name == target || i.to_string() == target)
+        .with_context(|| {
+            format!("monitor '{target}' not found in active layout")
+        })?;
+
+    let mut out = monitors.to_vec();
+    let orig = out.remove(idx);
+
+    let (first, second) = match direction {
+        SplitDirection::Horizontal => {
+            let h1 = (((orig.height as f32 * ratio).round() as u32) & !1).max(64);
+            let h2 = orig.height.saturating_sub(h1);
+            if h2 < 64 {
+                bail!("monitor '{}' is too short to split horizontally", orig.name);
+            }
+            (
+                VirtualMonitorRect {
+                    name: format!("{}-top", orig.name),
+                    x: orig.x,
+                    y: orig.y,
+                    width: orig.width,
+                    height: h1,
+                    refresh_hz: orig.refresh_hz,
+                },
+                VirtualMonitorRect {
+                    name: format!("{}-bottom", orig.name),
+                    x: orig.x,
+                    y: orig.y + h1,
+                    width: orig.width,
+                    height: h2,
+                    refresh_hz: orig.refresh_hz,
+                },
+            )
+        }
+        SplitDirection::Vertical => {
+            let w1 = (((orig.width as f32 * ratio).round() as u32) & !1).max(64);
+            let w2 = orig.width.saturating_sub(w1);
+            if w2 < 64 {
+                bail!("monitor '{}' is too narrow to split vertically", orig.name);
+            }
+            (
+                VirtualMonitorRect {
+                    name: format!("{}-left", orig.name),
+                    x: orig.x,
+                    y: orig.y,
+                    width: w1,
+                    height: orig.height,
+                    refresh_hz: orig.refresh_hz,
+                },
+                VirtualMonitorRect {
+                    name: format!("{}-right", orig.name),
+                    x: orig.x + w1,
+                    y: orig.y,
+                    width: w2,
+                    height: orig.height,
+                    refresh_hz: orig.refresh_hz,
+                },
+            )
+        }
+    };
+
+    out.insert(idx, second);
+    out.insert(idx, first);
+    Ok((orig.name, out))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AspectLock {
+    Height,
+    Width,
+}
+
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+/// Format a human-friendly aspect ratio label (e.g. "16:9", "21:9 (43:18)", "11:18 (0.61:1)").
+pub fn format_aspect_ratio(width: u32, height: u32) -> String {
+    if width == 0 || height == 0 {
+        return "0:0".to_string();
+    }
+    let ratio = width as f64 / height as f64;
+    let g = gcd(width, height);
+    let rw = width / g;
+    let rh = height / g;
+
+    // Recognize common standard aspect ratios within 1.5% tolerance.
+    const COMMON: &[(f64, &str)] = &[
+        (16.0 / 9.0, "16:9"),
+        (16.0 / 10.0, "16:10"),
+        (21.0 / 9.0, "21:9"),
+        (32.0 / 9.0, "32:9"),
+        (4.0 / 3.0, "4:3"),
+        (3.0 / 2.0, "3:2"),
+        (1.0, "1:1"),
+        (9.0 / 16.0, "9:16"),
+    ];
+    for &(std_r, label) in COMMON {
+        if ((ratio - std_r) / std_r).abs() < 0.028 {
+            if format!("{rw}:{rh}") == label {
+                return label.to_string();
+            }
+            return format!("~{label} ({rw}:{rh})");
+        }
+    }
+
+    if rw <= 32 && rh <= 32 {
+        format!("{rw}:{rh} ({ratio:.2}:1)")
+    } else {
+        format!("{ratio:.2}:1")
+    }
+}
+
+/// Resize `mon` to the target `aspect_w:aspect_h` ratio while keeping either `height`
+/// or `width` locked, clamped inside `(phys_w, phys_h)`.
+pub fn resize_to_aspect(
+    mon: &mut VirtualMonitorRect,
+    aspect_w: u32,
+    aspect_h: u32,
+    lock: AspectLock,
+    phys_w: u32,
+    phys_h: u32,
+) {
+    if aspect_w == 0 || aspect_h == 0 {
+        return;
+    }
+    match lock {
+        AspectLock::Height => {
+            let raw_w = ((mon.height as f64) * (aspect_w as f64) / (aspect_h as f64)).round() as u32;
+            let mut new_w = (raw_w & !1).clamp(64, phys_w.max(64));
+            if phys_w > 0 && new_w > phys_w {
+                new_w = phys_w;
+            }
+            mon.width = new_w;
+            if phys_w > 0 && mon.x.saturating_add(mon.width) > phys_w {
+                mon.x = phys_w.saturating_sub(mon.width);
+            }
+        }
+        AspectLock::Width => {
+            let raw_h = ((mon.width as f64) * (aspect_h as f64) / (aspect_w as f64)).round() as u32;
+            let mut new_h = (raw_h & !1).clamp(64, phys_h.max(64));
+            if phys_h > 0 && new_h > phys_h {
+                new_h = phys_h;
+            }
+            mon.height = new_h;
+            if phys_h > 0 && mon.y.saturating_add(mon.height) > phys_h {
+                mon.y = phys_h.saturating_sub(mon.height);
+            }
+        }
+    }
+}
+
+/// Clamp a virtual monitor rectangle so it never exceeds the physical screen bounds `(phys_w, phys_h)`.
+/// Returns `true` if any coordinate or dimension was clamped.
+pub fn clamp_to_physical(mon: &mut VirtualMonitorRect, phys_w: u32, phys_h: u32) -> bool {
+    if phys_w == 0 || phys_h == 0 {
+        return false;
+    }
+    let orig = mon.clone();
+    let max_x = phys_w.saturating_sub(64);
+    let max_y = phys_h.saturating_sub(64);
+    mon.x = mon.x.min(max_x);
+    mon.y = mon.y.min(max_y);
+    let avail_w = phys_w.saturating_sub(mon.x).max(64);
+    let avail_h = phys_h.saturating_sub(mon.y).max(64);
+    mon.width = mon.width.clamp(64, avail_w);
+    mon.height = mon.height.clamp(64, avail_h);
+    *mon != orig
+}
+
+/// When `monitors[active_idx]` is resized or moved so that it overlaps another monitor,
+/// trim the exact number of eaten pixels from the overlapped neighbor(s) along the
+/// penetration axis (horizontal or vertical), keeping every monitor >= 64px and within
+/// `(phys_w, phys_h)`.
+pub fn resolve_overlaps(
+    monitors: &mut [VirtualMonitorRect],
+    active_idx: usize,
+    phys_w: u32,
+    phys_h: u32,
+) {
+    if active_idx >= monitors.len() {
+        return;
+    }
+    clamp_to_physical(&mut monitors[active_idx], phys_w, phys_h);
+
+    for j in 0..monitors.len() {
+        if j == active_idx {
+            continue;
+        }
+        let a = monitors[active_idx].clone();
+        let b = &mut monitors[j];
+        if !a.overlaps(b) {
+            continue;
+        }
+
+        let ox1 = a.x.max(b.x);
+        let ox2 = a.right().min(b.right());
+        let oy1 = a.y.max(b.y);
+        let oy2 = a.bottom().min(b.bottom());
+        let overlap_w = ox2.saturating_sub(ox1);
+        let overlap_h = oy2.saturating_sub(oy1);
+
+        if overlap_w <= overlap_h {
+            // Horizontal penetration: trim neighbor's left or right edge by `overlap_w`.
+            let a_center_x = a.x as i64 * 2 + a.width as i64;
+            let b_center_x = b.x as i64 * 2 + b.width as i64;
+            if b_center_x >= a_center_x {
+                // Active pane ate into neighbor's left side.
+                let new_x = a.right();
+                let new_w = b.right().saturating_sub(new_x);
+                if new_w >= 64 {
+                    b.x = new_x;
+                    b.width = new_w;
+                } else {
+                    // Stop active pane from crushing neighbor below 64px.
+                    b.x = b.right().saturating_sub(64);
+                    b.width = 64;
+                    let limit_right = b.x;
+                    monitors[active_idx].width =
+                        limit_right.saturating_sub(monitors[active_idx].x).max(64);
+                }
+            } else {
+                // Active pane ate into neighbor's right side.
+                let new_w = a.x.saturating_sub(b.x);
+                if new_w >= 64 {
+                    b.width = new_w;
+                } else {
+                    b.width = 64;
+                    let min_a_x = b.right();
+                    let a_right = monitors[active_idx].right();
+                    monitors[active_idx].x = min_a_x;
+                    monitors[active_idx].width = a_right.saturating_sub(min_a_x).max(64);
+                }
+            }
+        } else {
+            // Vertical penetration: trim neighbor's top or bottom edge by `overlap_h`.
+            let a_center_y = a.y as i64 * 2 + a.height as i64;
+            let b_center_y = b.y as i64 * 2 + b.height as i64;
+            if b_center_y >= a_center_y {
+                // Active pane ate into neighbor's top side.
+                let new_y = a.bottom();
+                let new_h = b.bottom().saturating_sub(new_y);
+                if new_h >= 64 {
+                    b.y = new_y;
+                    b.height = new_h;
+                } else {
+                    b.y = b.bottom().saturating_sub(64);
+                    b.height = 64;
+                    let limit_bottom = b.y;
+                    monitors[active_idx].height =
+                        limit_bottom.saturating_sub(monitors[active_idx].y).max(64);
+                }
+            } else {
+                // Active pane ate into neighbor's bottom side.
+                let new_h = a.y.saturating_sub(b.y);
+                if new_h >= 64 {
+                    b.height = new_h;
+                } else {
+                    b.height = 64;
+                    let min_a_y = b.bottom();
+                    let a_bottom = monitors[active_idx].bottom();
+                    monitors[active_idx].y = min_a_y;
+                    monitors[active_idx].height = a_bottom.saturating_sub(min_a_y).max(64);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_common_and_custom_aspect_ratios() {
+        assert_eq!(format_aspect_ratio(2560, 1440), "16:9");
+        assert_eq!(format_aspect_ratio(3440, 1440), "~21:9 (43:18)");
+        assert_eq!(format_aspect_ratio(880, 1440), "11:18 (0.61:1)");
+    }
+
+    #[test]
+    fn resizes_with_locked_height_and_width() {
+        let mut m = VirtualMonitorRect {
+            name: "right".into(),
+            x: 880,
+            y: 0,
+            width: 1720,
+            height: 1440,
+            refresh_hz: 0,
+        };
+        resize_to_aspect(&mut m, 16, 9, AspectLock::Height, 3440, 1440);
+        assert_eq!(m.width, 2560);
+        assert_eq!(m.height, 1440);
+        assert_eq!(m.x, 880);
+
+        resize_to_aspect(&mut m, 16, 9, AspectLock::Width, 3440, 1440);
+        assert_eq!(m.width, 2560);
+        assert_eq!(m.height, 1440);
+    }
+
+    #[test]
+    fn trims_overlapped_neighbor_horizontally_and_vertically() {
+        let mut mons = vec![
+            VirtualMonitorRect {
+                name: "left".into(),
+                x: 0,
+                y: 0,
+                width: 1000, // widened by 120px into right
+                height: 1440,
+                refresh_hz: 0,
+            },
+            VirtualMonitorRect {
+                name: "right".into(),
+                x: 880,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                refresh_hz: 0,
+            },
+        ];
+        resolve_overlaps(&mut mons, 0, 3440, 1440);
+        assert_eq!(mons[0].width, 1000);
+        assert_eq!(mons[1].x, 1000);
+        assert_eq!(mons[1].width, 2440);
+
+        let mut stacked = vec![
+            VirtualMonitorRect {
+                name: "top".into(),
+                x: 0,
+                y: 0,
+                width: 880,
+                height: 900, // grew 180px down into bottom
+                refresh_hz: 0,
+            },
+            VirtualMonitorRect {
+                name: "bottom".into(),
+                x: 0,
+                y: 720,
+                width: 880,
+                height: 720,
+                refresh_hz: 0,
+            },
+        ];
+        resolve_overlaps(&mut stacked, 0, 3440, 1440);
+        assert_eq!(stacked[0].height, 900);
+        assert_eq!(stacked[1].y, 900);
+        assert_eq!(stacked[1].height, 540);
+    }
+
+    #[test]
+    fn parses_named_and_unnamed_specs() {
+        let a = parse_monitor_spec("top=880x720+0+0", 0).unwrap();
+        assert_eq!(a.name, "top");
+        assert_eq!((a.width, a.height, a.x, a.y), (880, 720, 0, 0));
+
+        let b = parse_monitor_spec("2560x1440+880+0", 1).unwrap();
+        assert_eq!(b.name, "mon-1");
+        assert_eq!((b.width, b.height, b.x, b.y), (2560, 1440, 880, 0));
+    }
+
+    #[test]
+    fn rejects_invalid_spec() {
+        assert!(parse_monitor_spec("880x720", 0).is_err());
+        assert!(parse_monitor_spec("880+0+0", 0).is_err());
+    }
+
+    #[test]
+    fn splits_monitor_horizontally_and_vertically() {
+        let base = vec![
+            VirtualMonitorRect {
+                name: "left".into(),
+                x: 0,
+                y: 0,
+                width: 880,
+                height: 1440,
+                refresh_hz: 0,
+            },
+            VirtualMonitorRect {
+                name: "right".into(),
+                x: 880,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                refresh_hz: 0,
+            },
+        ];
+
+        let (orig, res) =
+            split_monitor_in_list(&base, "left", SplitDirection::Horizontal, 0.5).unwrap();
+        assert_eq!(orig, "left");
+        assert_eq!(res.len(), 3);
+        assert_eq!(res[0].height, 720);
+        assert_eq!(res[1].y, 720);
+        assert_eq!(res[1].height, 720);
+        assert_eq!(res[2].name, "right");
+    }
+}

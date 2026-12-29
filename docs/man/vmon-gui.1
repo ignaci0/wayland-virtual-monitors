@@ -1,0 +1,79 @@
+.TH VMON-GUI 1 "December 2026" "vmon 0.1.0" "User Commands"
+.SH NAME
+vmon-gui \- GTK4 graphical layout editor and manager for Wayland Virtual Monitors
+.SH SYNOPSIS
+.B vmon-gui
+.SH DESCRIPTION
+.B vmon-gui
+is a native GTK4 desktop application (styled after GNOME Settings) for creating, editing, reordering, and applying software-defined virtual monitor layouts on Linux/Wayland.
+.PP
+It shares its IPC client, layout geometry engine, configuration parser, and D-Bus systemd management in-process with
+.BR vmonctl (1)
+via
+.BR vmon-core .
+Live layout editing and saving to your per-user XDG configuration require no root privileges; privileged system actions prompt via Polkit only when needed.
+.SH INTERFACE
+.TP
+.B Left Sidebar (Layouts)
+Lists all available layout profiles in custom order, marking the currently live layout with an
+.B Active
+badge.
+Click
+.B +
+to create a new layout starting with a single full-screen virtual monitor.
+Drag and drop rows (or use the
+.B Up
+/
+.B Down
+buttons) to reorder layouts; order is persisted automatically.
+.TP
+.B Display Arrangement & Selected Monitor
+Interactive proportional canvas of your physical monitor showing each virtual pane's index, name, resolution, and aspect ratio.
+Click any pane to select and edit its
+.BR Name ,
+.BR Position " (X, Y),"
+.BR Resolution " (Width x Height),"
+or resize to common aspect ratios
+.RB ( 16:9 , " 16:10" , " 21:9" , " 4:3" , " 3:2" , " 1:1" , " 9:16" )
+with either
+.B Lock Height
+or
+.B Lock Width .
+Overlapping an adjacent pane automatically trims the eaten pixels from the neighbor while clamping all panes inside physical display bounds.
+Each parameter row includes an undo/rollback button to restore the last saved value.
+.TP
+.B Daemon & System
+Provides safe
+.B RAM-Only Test Mode
+(hidden automatically once permanent boot mode is active/enabled),
+.B Permanent Service Lifecycle
+controls for
+.B vmon-presenter.service
+over D-Bus (Start, Restart, Stop, Enable, Disable, Daemon Reload), and a
+.B Permanent Installation
+checklist with
+.B Install Permanently
+and
+.B Uninstall
+actions.
+.SH KEYBOARD SHORTCUTS
+.TP
+.B Ctrl+S
+Save the currently edited layout profile to
+.IR $XDG_CONFIG_HOME/vmon/config.toml .
+.SH FILES
+.TP
+.I $XDG_CONFIG_HOME/vmon/config.toml
+Per-user layout presets and custom sidebar order (defaults to
+.IR ~/.config/vmon/config.toml ).
+.TP
+.I /etc/vmon/config.toml
+System-wide baseline configuration used before user login.
+.TP
+.I /run/vmon/presenter.sock
+Unix domain control socket of
+.BR vmon-presenter (8).
+.SH SEE ALSO
+.BR vmonctl (1),
+.BR vmon-presenter (8),
+.BR vmon.conf (5)

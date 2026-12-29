@@ -1,0 +1,197 @@
+.TH VMON.CONF 5 "December 2026" "vmon 0.1.0" "File Formats"
+.SH NAME
+vmon.conf \- configuration file format for Wayland Virtual Monitors
+.SH SYNOPSIS
+.I /etc/vmon/config.toml
+.br
+.I $XDG_CONFIG_HOME/vmon/config.toml
+.SH DESCRIPTION
+Wayland Virtual Monitors uses a two-tier TOML configuration:
+.TP
+.I /etc/vmon/config.toml
+System-wide baseline read by
+.BR vmon-presenter (8)
+at boot before any user logs in.
+Defines the physical display target, virtual driver parameters, and the boot default layout.
+.TP
+.I $XDG_CONFIG_HOME/vmon/config.toml
+Per-user layout configuration (defaults to
+.IR ~/.config/vmon/config.toml )
+written by
+.BR vmon-gui (1)
+without requiring root permissions.
+Stores custom user layout presets and sidebar ordering.
+.SH TOP-LEVEL KEYS
+.TP
+.B default_layout = \fI"NAME"\fR
+Required. Name of the layout profile under
+.B [layouts.\fINAME\fB]
+activated at startup.
+The shipped default is
+.BR """fullscreen""" .
+.TP
+.B socket_path = \fI"PATH"\fR
+Optional. Unix domain socket path for IPC.
+Defaults to
+.BR """/run/vmon/presenter.sock""" .
+.TP
+.B layout_order = [ \fI"name1"\fR, \fI"name2"\fR, ... ]
+Optional. Display order of layout profiles in
+.BR vmon-gui (1)
+and
+.BR "vmonctl list" .
+Any layout not listed is appended alphabetically.
+.SH [physical] SECTION
+Configures the physical DRM/KMS display owned by
+.BR vmon-presenter (8).
+.TP
+.B card = \fI"/dev/dri/cardN" | "auto"\fR
+DRM primary card node driving the physical monitor.
+.B "auto"
+selects the first card with a connected display.
+.TP
+.B connector = \fI"NAME" | "auto"\fR
+DRM connector name such as
+.B "HDMI-A-2"
+or
+.BR "DP-1" .
+.B "auto"
+selects the first connected output on the chosen card.
+.TP
+.BR width " = " \fIU32\fR ", " height " = " \fIU32\fR
+Target physical resolution in pixels.
+Setting
+.B 0
+selects the connector's preferred native mode.
+.TP
+.B refresh_hz = \fIU32\fR
+Target physical refresh rate in Hz.
+Setting
+.B 0
+automatically selects the highest refresh rate advertised for the chosen resolution (e.g.\& 100 Hz over HDMI or 140 Hz over DisplayPort).
+.SH [virtual_driver] SECTION
+Configures the dynamic
+.B hermes_kms
+ConfigFS virtual DRM device.
+.TP
+.B configfs_group = \fI"NAME"\fR
+ConfigFS group directory name under
+.IR /sys/kernel/config/hermes-kms/ .
+Defaults to
+.BR """vmon-host""" .
+.TP
+.B max_outputs = \fI1..8\fR
+Maximum number of simultaneous virtual monitors exposed on the virtual card.
+Defaults to
+.BR 4 .
+.TP
+.B monitor_name = \fI"STRING"\fR
+Friendly EDID monitor name shown in desktop display settings (default
+.BR """VirtualMon""" ).
+.TP
+.B output_prefix = \fI"STRING"\fR
+Connector name prefix (default
+.BR """VMON-""" ).
+.TP
+.B hdr_enable = \fItrue | false\fR
+Advertise 10-bit HDR10 (BT.2020 + ST.2084 PQ) on virtual outputs and allocate a 10-bit
+.B XRGB2101010
+physical scanout surface when supported.
+Defaults to
+.BR true .
+.SH [layouts.\fINAME\fB] SECTIONS
+Each named layout defines a human-readable
+.B description
+and an array of
+.B [[layouts.\fINAME\fB.monitors]]
+tables:
+.TP
+.B name = \fI"STRING"\fR
+Unique monitor identifier within the layout (used by
+.BR "vmonctl split"
+and
+.BR vmon-gui (1)).
+.TP
+.BR x " = " \fIU32\fR ", " y " = " \fIU32\fR
+Top-left offset in pixels inside the physical monitor.
+.TP
+.BR width " = " \fIU32\fR ", " height " = " \fIU32\fR
+Virtual monitor dimensions in pixels (at least
+.BR 64 ).
+Setting
+.B 0
+automatically fills the remaining physical display width or height from
+.RB ( x , " y" ).
+.TP
+.B refresh_hz = \fIU32\fR
+Optional per-monitor refresh rate override in Hz
+.RB ( 0
+inherits the physical monitor's refresh rate).
+.SH VALIDATION RULES
+Every layout is validated before activation or saving:
+.IP \(bu 2
+Monitor count must be between
+.B 1
+and
+.BR virtual_driver.max_outputs .
+.IP \(bu 2
+Monitor names must be non-empty and unique within each layout.
+.IP \(bu 2
+Each monitor must be at least
+.B 64x64
+pixels (or
+.B 0
+for auto-fill) and fit strictly within the physical display bounds.
+.IP \(bu 2
+No two virtual monitors in the same layout may overlap.
+.SH EXAMPLE
+.nf
+default_layout = "fullscreen"
+socket_path = "/run/vmon/presenter.sock"
+layout_order = ["fullscreen", "right-16x9"]
+
+[physical]
+card = "auto"
+connector = "auto"
+width = 0
+height = 0
+refresh_hz = 0
+
+[virtual_driver]
+configfs_group = "vmon-host"
+max_outputs = 4
+monitor_name = "VirtualMon"
+output_prefix = "VMON-"
+hdr_enable = true
+
+[layouts.fullscreen]
+description = "Single full-screen virtual monitor matching physical display"
+
+[[layouts.fullscreen.monitors]]
+name = "main"
+x = 0
+y = 0
+width = 0
+height = 0
+
+[layouts.right-16x9]
+description = "16:9 on the right + remaining width on the left"
+
+[[layouts.right-16x9.monitors]]
+name = "left"
+x = 0
+y = 0
+width = 880
+height = 1440
+
+[[layouts.right-16x9.monitors]]
+name = "right"
+x = 880
+y = 0
+width = 2560
+height = 1440
+.fi
+.SH SEE ALSO
+.BR vmon-presenter (8),
+.BR vmonctl (1),
+.BR vmon-gui (1)

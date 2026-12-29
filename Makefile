@@ -1,0 +1,130 @@
+VERSION         := 0.1.0
+NAME            := wayland-virtual-monitors
+PREFIX          ?= /usr/local
+MANDIR          ?= $(PREFIX)/share/man
+SYSCONFDIR      ?= /etc
+SYSTEMD_UNITDIR ?= /etc/systemd/system
+UDEV_RULESDIR   ?= /etc/udev/rules.d
+DESTDIR         ?=
+
+CARGO           ?= cargo
+INSTALL         ?= install
+
+HERMES_DIR       = third_party/Hermes-KMS
+DIST_DIR         = dist
+RPM_TOPDIR       = $(CURDIR)/$(DIST_DIR)/rpmbuild
+TARBALL          = $(DIST_DIR)/$(NAME)-$(VERSION).tar.gz
+
+.PHONY: all build test install install-services install-dkms uninstall-services uninstall dist rpm clean
+
+all: build
+
+build:
+	$(CARGO) build --release
+	@if [ -f "$(HERMES_DIR)/Makefile" ]; then \
+		echo "Building Hermes-KMS kernel module..."; \
+		$(MAKE) -C "$(HERMES_DIR)"; \
+	fi
+
+test:
+	$(CARGO) test --workspace
+
+# Safe install: binaries, desktop entry, and default config ONLY (no systemd/udev changes).
+install:
+	$(INSTALL) -Dm755 target/release/vmon-presenter "$(DESTDIR)$(PREFIX)/bin/vmon-presenter"
+	$(INSTALL) -Dm755 target/release/vmonctl "$(DESTDIR)$(PREFIX)/bin/vmonctl"
+	$(INSTALL) -Dm755 target/release/vmon-gui "$(DESTDIR)$(PREFIX)/bin/vmon-gui"
+	$(INSTALL) -Dm644 packaging/vmon-gui.desktop "$(DESTDIR)$(PREFIX)/share/applications/vmon-gui.desktop"
+	$(INSTALL) -Dm644 docs/man/vmonctl.1 "$(DESTDIR)$(MANDIR)/man1/vmonctl.1"
+	$(INSTALL) -Dm644 docs/man/vmon-gui.1 "$(DESTDIR)$(MANDIR)/man1/vmon-gui.1"
+	$(INSTALL) -Dm644 docs/man/vmon.conf.5 "$(DESTDIR)$(MANDIR)/man5/vmon.conf.5"
+	$(INSTALL) -Dm644 docs/man/vmon-presenter.8 "$(DESTDIR)$(MANDIR)/man8/vmon-presenter.8"
+	@if [ ! -f "$(DESTDIR)$(SYSCONFDIR)/vmon/config.toml" ]; then \
+		$(INSTALL) -Dm644 config/default.toml "$(DESTDIR)$(SYSCONFDIR)/vmon/config.toml"; \
+	else \
+		echo "Preserving existing $(DESTDIR)$(SYSCONFDIR)/vmon/config.toml"; \
+	fi
+	@if [ -z "$(DESTDIR)" ]; then \
+		echo ""; \
+		echo "Installed vmon binaries and desktop launcher to $(PREFIX) (no boot/udev changes made)."; \
+		echo "Next steps:"; \
+		echo "  1. Test safely first: open 'Virtual Monitors' (vmon-gui) -> Daemon & System -> Start Test Mode"; \
+		echo "     (or run 'vmonctl system test-start')."; \
+		echo "  2. Once satisfied, install permanent boot services & udev rules:"; \
+		echo "     sudo make install-services && sudo make install-dkms"; \
+	fi
+
+# Opt-in permanent integration: systemd units, emergency fallback, and udev seat isolation rule.
+install-services:
+	$(INSTALL) -Dm755 packaging/vmon-fallback.sh "$(DESTDIR)$(PREFIX)/libexec/vmon-fallback.sh"
+	$(INSTALL) -Dm644 packaging/vmon-presenter.service "$(DESTDIR)$(SYSTEMD_UNITDIR)/vmon-presenter.service"
+	$(INSTALL) -Dm644 packaging/vmon-fallback.service "$(DESTDIR)$(SYSTEMD_UNITDIR)/vmon-fallback.service"
+	$(INSTALL) -Dm644 packaging/99-vmon-seat.rules "$(DESTDIR)$(UDEV_RULESDIR)/99-vmon-seat.rules"
+	@if [ -z "$(DESTDIR)" ]; then \
+		systemctl daemon-reload || true; \
+		udevadm control --reload-rules || true; \
+		echo ""; \
+		echo "Installed systemd units and udev seat rule."; \
+		echo "Enable on boot with: sudo systemctl enable vmon-presenter.service"; \
+	fi
+
+install-dkms:
+	@if [ ! -f "$(HERMES_DIR)/dkms.conf" ]; then \
+		echo "Hermes-KMS not found at $(HERMES_DIR). Clone https://github.com/Open-Pantheon/Hermes-KMS first." >&2; \
+		exit 1; \
+	fi
+	dkms add "./$(HERMES_DIR)" || true
+	dkms autoinstall
+
+uninstall-services:
+	@if [ -z "$(DESTDIR)" ]; then \
+		systemctl disable --now vmon-presenter.service 2>/dev/null || true; \
+	fi
+	rm -f "$(DESTDIR)$(PREFIX)/libexec/vmon-fallback.sh"
+	rm -f "$(DESTDIR)$(SYSTEMD_UNITDIR)/vmon-presenter.service"
+	rm -f "$(DESTDIR)$(SYSTEMD_UNITDIR)/vmon-fallback.service"
+	rm -f "$(DESTDIR)$(UDEV_RULESDIR)/99-vmon-seat.rules"
+	@if [ -z "$(DESTDIR)" ]; then \
+		systemctl daemon-reload || true; \
+		udevadm control --reload-rules || true; \
+		udevadm trigger --subsystem-match=drm || true; \
+	fi
+
+uninstall: uninstall-services
+	rm -f "$(DESTDIR)$(PREFIX)/bin/vmon-presenter"
+	rm -f "$(DESTDIR)$(PREFIX)/bin/vmonctl"
+	rm -f "$(DESTDIR)$(PREFIX)/bin/vmon-gui"
+	rm -f "$(DESTDIR)$(PREFIX)/share/applications/vmon-gui.desktop"
+	rm -f "$(DESTDIR)$(MANDIR)/man1/vmonctl.1"
+	rm -f "$(DESTDIR)$(MANDIR)/man1/vmon-gui.1"
+	rm -f "$(DESTDIR)$(MANDIR)/man5/vmon.conf.5"
+	rm -f "$(DESTDIR)$(MANDIR)/man8/vmon-presenter.8"
+	@if [ -z "$(DESTDIR)" ]; then \
+		echo "Uninstalled Wayland Virtual Monitors (preserved $(SYSCONFDIR)/vmon/config.toml and user XDG configs)."; \
+	fi
+
+dist:
+	mkdir -p "$(DIST_DIR)"
+	tar --transform "s,^\.,$(NAME)-$(VERSION)," \
+		--exclude='./.git' \
+		--exclude='./target' \
+		--exclude='./third_party' \
+		--exclude='./dist' \
+		-czf "$(TARBALL)" .
+	@echo "Created release tarball: $(TARBALL)"
+
+rpm: dist
+	mkdir -p "$(RPM_TOPDIR)/SOURCES" "$(RPM_TOPDIR)/SPECS" "$(RPM_TOPDIR)/BUILD" "$(RPM_TOPDIR)/RPMS" "$(RPM_TOPDIR)/SRPMS"
+	cp "$(TARBALL)" "$(RPM_TOPDIR)/SOURCES/"
+	cp packaging/rpm/$(NAME).spec "$(RPM_TOPDIR)/SPECS/"
+	rpmbuild --define "_topdir $(RPM_TOPDIR)" -ba "$(RPM_TOPDIR)/SPECS/$(NAME).spec"
+	@echo ""
+	@echo "Built RPM packages:"
+	@find "$(RPM_TOPDIR)/RPMS" "$(RPM_TOPDIR)/SRPMS" -name '*.rpm' | sort
+
+clean:
+	$(CARGO) clean
+	rm -rf "$(DIST_DIR)"
+	@if [ -f "$(HERMES_DIR)/Makefile" ]; then \
+		$(MAKE) -C "$(HERMES_DIR)" clean || true; \
+	fi

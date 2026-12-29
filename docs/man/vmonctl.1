@@ -1,0 +1,166 @@
+.TH VMONCTL 1 "December 2026" "vmon 0.1.0" "User Commands"
+.SH NAME
+vmonctl \- control CLI for Wayland Virtual Monitors
+.SH SYNOPSIS
+.B vmonctl
+.RB [ \-s | \-\-socket
+.IR PATH ]
+.I COMMAND
+.RI [ ARGS ...]
+.SH DESCRIPTION
+.B vmonctl
+communicates directly with the running
+.BR vmon-presenter (8)
+daemon over its Unix domain socket and with
+.BR systemd (1)
+over D-Bus to inspect, switch, split, and manage software-defined virtual monitors on Linux/Wayland.
+.PP
+All live layout, split, status, and reload operations run unprivileged without requiring root permissions.
+Privileged systemd lifecycle actions prompt for authorization via Polkit only when required.
+.SH OPTIONS
+.TP
+.BR \-s ", " \-\-socket " " \fIPATH\fR
+Path to the
+.B vmon-presenter
+Unix domain control socket.
+Defaults to
+.IR /run/vmon/presenter.sock .
+.TP
+.BR \-h ", " \-\-help
+Print usage information and exit.
+.SH COMMANDS
+.TP
+.B status
+Display the active physical DRM card, connector, resolution, refresh rate, virtual Hermes-KMS card, active layout name, total presented frames, and per-output geometry/frame/cursor state.
+.TP
+.B list
+List all configured layouts in their configured order, marking the active layout with
+.BR * .
+.TP
+.BI layout " NAME"
+Hot-switch to a named layout profile (for example
+.I fullscreen
+or a user-defined preset) without restarting your desktop environment or window manager.
+.TP
+.BI split " TARGET DIRECTION " "\fR[\fP\-r|\-\-ratio \fIRATIO\fP\fR]\fP"
+Dynamically split an active virtual monitor on the fly.
+.I TARGET
+is either the monitor's name (e.g.\&
+.IR left )
+or its 0-based output index (e.g.\&
+.IR 0 ).
+.I DIRECTION
+is
+.B horizontal
+(top/bottom) or
+.B vertical
+(left/right).
+.I RATIO
+sets the proportion of the first half between
+.B 0.1
+and
+.B 0.9
+(default
+.BR 0.5 ).
+.TP
+.BI apply " SPEC..."
+Apply an ad-hoc geometry on the fly.
+Each
+.I SPEC
+uses the format
+.RI [ name= ] WxH+X+Y
+(for example:
+.BR "vmonctl apply top=880x720+0+0 bottom=880x720+0+720 main=2560x1440+880+0" ).
+.TP
+.B reload
+Reload layout profiles from the active configuration file without restarting
+.BR vmon-presenter (8).
+.TP
+.BI service " ACTION " "\fR[\fP\-u|\-\-unit \fIUNIT\fP\fR]\fP"
+Control the presenter systemd service directly over D-Bus
+.RB ( org.freedesktop.systemd1 ).
+.I ACTION
+is one of:
+.BR status ,
+.BR start ,
+.BR stop ,
+.BR restart ,
+.BR enable ,
+.BR disable ,
+or
+.BR daemon-reload .
+.TP
+.BI system " ACTION " "\fR[\fP\-\-enable\fR]\fP"
+Inspect or manage system installation and safe RAM-only test mode.
+.I ACTION
+is one of:
+.RS
+.TP
+.B status
+Show installation status of systemd units, boot state, permanent vs.\& RAM-only udev rules, binaries, system config, and the
+.B hermes_kms
+kernel module.
+.TP
+.B install
+Install binaries, systemd units, emergency fallback script, udev seat rule, and (if available) register
+.B hermes_kms
+via DKMS. Pass
+.B \-\-enable
+to enable
+.B vmon-presenter.service
+at boot.
+.TP
+.B uninstall
+Disable and remove systemd units, fallback script, and udev seat rules while preserving configuration files.
+.TP
+.B test-start
+Start non-persistent RAM-only test mode (writes the udev rule only to
+.IR /run/udev/rules.d/ ,
+so rebooting always restores stock settings). Restarts the display manager.
+.TP
+.B test-stop
+Stop RAM-only test mode, remove the RAM udev rule, and restore the display manager onto the native physical monitor.
+.RE
+.TP
+.B shutdown
+Gracefully stop the running
+.BR vmon-presenter (8)
+daemon and restore the physical display's original CRTC state.
+.SH EXAMPLES
+.PP
+Show current status:
+.RS
+.nf
+vmonctl status
+.fi
+.RE
+.PP
+Split the left monitor into stacked top and bottom halves:
+.RS
+.nf
+vmonctl split left horizontal
+.fi
+.RE
+.PP
+Apply an asymmetric 16:9-right dual layout on a 3440x1440 ultrawide:
+.RS
+.nf
+vmonctl apply left=880x1440+0+0 right=2560x1440+880+0
+.fi
+.RE
+.SH FILES
+.TP
+.I /run/vmon/presenter.sock
+Default Unix domain control socket for
+.BR vmon-presenter (8).
+.TP
+.I $XDG_CONFIG_HOME/vmon/config.toml
+Per-user layout configuration file (defaults to
+.IR ~/.config/vmon/config.toml ).
+.TP
+.I /etc/vmon/config.toml
+System-wide baseline configuration file.
+.SH SEE ALSO
+.BR vmon-gui (1),
+.BR vmon-presenter (8),
+.BR vmon.conf (5)

@@ -1,0 +1,38 @@
+# Wayland Virtual Monitors (vmon) default configuration
+# Auto-detects the connected physical monitor, native resolution, and highest refresh rate.
+
+default_layout = "fullscreen"
+socket_path = "/run/vmon/presenter.sock"
+
+[physical]
+# Path to the DRM card driving your physical monitor, or "auto" to pick the first card with a connected display.
+card = "auto"
+# Connector name such as "HDMI-A-2" or "DP-1", or "auto" to pick the first connected output on the card.
+connector = "auto"
+# Target physical resolution (0 = use the connector's preferred native resolution).
+width = 0
+height = 0
+# Target refresh rate in Hz (0 = auto-select the highest available refresh rate for the chosen mode).
+refresh_hz = 0
+
+[virtual_driver]
+# Hermes-KMS configfs group name (created under /sys/kernel/config/hermes-kms/<group_name>)
+configfs_group = "vmon-host"
+# Maximum number of virtual outputs exposed simultaneously (1..=8)
+max_outputs = 4
+# Friendly monitor name and output prefix shown in GNOME / KDE / Sway / Hyprland
+monitor_name = "VirtualMon"
+output_prefix = "VMON-"
+# Set to false for standard SDR, true to advertise 10-bit HDR10 on virtual outputs
+hdr_enable = true
+
+# Single default profile: full physical screen (width=0 / height=0 resolves to physical native resolution)
+[layouts.fullscreen]
+description = "Single full-screen virtual monitor matching the physical display"
+
+[[layouts.fullscreen.monitors]]
+name = "main"
+x = 0
+y = 0
+width = 0
+height = 0

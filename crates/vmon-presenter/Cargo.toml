@@ -1,0 +1,17 @@
+[package]
+name = "vmon-presenter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ctrlc = "3"
+drm = "0.14"
+gbm = "0.18"
+libc.workspace = true
+libloading = "0.8"
+tracing.workspace = true
+tracing-subscriber.workspace = true
+vmon-core = { path = "../vmon-core" }
