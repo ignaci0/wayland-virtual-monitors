@@ -30,11 +30,19 @@ pub const TEST_UNIT: &str = "vmon-presenter-test.service";
 
 pub const PRESENTER_UNIT_PATH: &str = "/etc/systemd/system/vmon-presenter.service";
 pub const FALLBACK_UNIT_PATH: &str = "/etc/systemd/system/vmon-fallback.service";
+pub const SYSTEM_PRESENTER_UNIT_PATH: &str = "/usr/lib/systemd/system/vmon-presenter.service";
+pub const SYSTEM_FALLBACK_UNIT_PATH: &str = "/usr/lib/systemd/system/vmon-fallback.service";
 pub const FALLBACK_SCRIPT_PATH: &str = "/usr/local/libexec/vmon-fallback.sh";
+pub const SYSTEM_FALLBACK_SCRIPT_PATH: &str = "/usr/libexec/vmon-fallback.sh";
 pub const UDEV_RULE_PATH: &str = "/etc/udev/rules.d/99-vmon-seat.rules";
 pub const RAM_UDEV_RULE_PATH: &str = "/run/udev/rules.d/99-vmon-seat.rules";
+pub const UDEV_RULE_TEMPLATE_PATHS: &[&str] = &[
+    "/usr/share/wayland-virtual-monitors/99-vmon-seat.rules",
+    "/usr/local/share/wayland-virtual-monitors/99-vmon-seat.rules",
+];
 pub const SYSTEM_CONFIG_PATH: &str = "/etc/vmon/config.toml";
 pub const BIN_DIR: &str = "/usr/local/bin";
+pub const SYSTEM_BIN_DIR: &str = "/usr/bin";
 
 const PRESENTER_SERVICE_SRC: &str = include_str!("../../../packaging/vmon-presenter.service");
 const FALLBACK_SERVICE_SRC: &str = include_str!("../../../packaging/vmon-fallback.service");
@@ -62,15 +70,71 @@ pub struct InstallationStatus {
     pub unit_file_state: String,
 }
 
+fn root_path(root: &Path, abs: &str) -> PathBuf {
+    let rel = abs.strip_prefix('/').unwrap_or(abs);
+    if root == Path::new("/") {
+        PathBuf::from(abs)
+    } else {
+        root.join(rel)
+    }
+}
+
+/// Load the udev seat-isolation rule template, preferring `/usr/share/wayland-virtual-monitors/`
+/// (RPM install), then `/usr/local/share/wayland-virtual-monitors/` (source install), and
+/// finally the compiled-in fallback template.
+pub fn load_udev_rule_template() -> String {
+    load_udev_rule_template_in(Path::new("/"))
+}
+
+fn load_udev_rule_template_in(root: &Path) -> String {
+    for candidate in UDEV_RULE_TEMPLATE_PATHS {
+        let p = root_path(root, candidate);
+        if let Ok(content) = fs::read_to_string(&p) {
+            if !content.trim().is_empty() {
+                return content;
+            }
+        }
+    }
+    UDEV_RULE_SRC.to_string()
+}
+
+fn is_usr_packaged_in(root: &Path) -> bool {
+    root_path(root, SYSTEM_BIN_DIR).join("vmon-presenter").exists()
+        && root_path(root, SYSTEM_PRESENTER_UNIT_PATH).exists()
+        && root_path(root, SYSTEM_FALLBACK_UNIT_PATH).exists()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FsProbe {
+    units_installed: bool,
+    udev_permanent: bool,
+    udev_ram_only: bool,
+    binaries_installed: bool,
+    system_config_installed: bool,
+}
+
+fn probe_fs_in(root: &Path) -> FsProbe {
+    let etc_units = root_path(root, PRESENTER_UNIT_PATH).exists()
+        && root_path(root, FALLBACK_UNIT_PATH).exists();
+    let usr_units = root_path(root, SYSTEM_PRESENTER_UNIT_PATH).exists()
+        && root_path(root, SYSTEM_FALLBACK_UNIT_PATH).exists();
+    let local_bins = root_path(root, BIN_DIR).join("vmon-presenter").exists()
+        && root_path(root, BIN_DIR).join("vmonctl").exists();
+    let usr_bins = root_path(root, SYSTEM_BIN_DIR).join("vmon-presenter").exists()
+        && root_path(root, SYSTEM_BIN_DIR).join("vmonctl").exists();
+
+    FsProbe {
+        units_installed: etc_units || usr_units,
+        udev_permanent: root_path(root, UDEV_RULE_PATH).exists(),
+        udev_ram_only: root_path(root, RAM_UDEV_RULE_PATH).exists(),
+        binaries_installed: local_bins || usr_bins,
+        system_config_installed: root_path(root, SYSTEM_CONFIG_PATH).exists(),
+    }
+}
+
 impl InstallationStatus {
     pub fn probe() -> Self {
-        let units_installed =
-            Path::new(PRESENTER_UNIT_PATH).exists() && Path::new(FALLBACK_UNIT_PATH).exists();
-        let udev_permanent = Path::new(UDEV_RULE_PATH).exists();
-        let udev_ram_only = Path::new(RAM_UDEV_RULE_PATH).exists();
-        let binaries_installed = Path::new(BIN_DIR).join("vmon-presenter").exists()
-            && Path::new(BIN_DIR).join("vmonctl").exists();
-        let system_config_installed = Path::new(SYSTEM_CONFIG_PATH).exists();
+        let fs_probe = probe_fs_in(Path::new("/"));
         let hermes_module_loaded = Path::new("/sys/module/hermes_kms").exists();
         let hermes_module_installed = Command::new("/usr/sbin/modinfo")
             .arg("hermes_kms")
@@ -81,11 +145,11 @@ impl InstallationStatus {
             get_unit_file_state(PROD_UNIT).unwrap_or_else(|_| "not-installed".to_string());
 
         Self {
-            units_installed,
-            udev_permanent,
-            udev_ram_only,
-            binaries_installed,
-            system_config_installed,
+            units_installed: fs_probe.units_installed,
+            udev_permanent: fs_probe.udev_permanent,
+            udev_ram_only: fs_probe.udev_ram_only,
+            binaries_installed: fs_probe.binaries_installed,
+            system_config_installed: fs_probe.system_config_installed,
             hermes_module_installed,
             hermes_module_loaded,
             unit_file_state,
@@ -253,9 +317,116 @@ pub fn disable_unit(unit_name: &str) -> Result<String> {
     Ok(format!("Disabled {unit_name} from starting on boot."))
 }
 
+/// Core filesystem installation logic parameterized by `root` for sandboxed testing.
+fn install_system_files_in(
+    root: &Path,
+    bin_source_dir: &Path,
+    source_config: Option<&Path>,
+) -> Result<()> {
+    let usr_packaged = is_usr_packaged_in(root);
+
+    if !usr_packaged {
+        // 1. Install binaries from bin_source_dir into /usr/local/bin
+        let bin_dir = root_path(root, BIN_DIR);
+        fs::create_dir_all(&bin_dir).context("create /usr/local/bin")?;
+        for bin_name in ["vmon-presenter", "vmonctl", "vmon-gui"] {
+            let src = bin_source_dir.join(bin_name);
+            if src.exists() {
+                let dst = bin_dir.join(bin_name);
+                if src != dst {
+                    fs::copy(&src, &dst)
+                        .with_context(|| format!("copy {} -> {}", src.display(), dst.display()))?;
+                    fs::set_permissions(&dst, fs::Permissions::from_mode(0o755))?;
+                }
+            }
+        }
+
+        // 2. Install fallback script
+        let fb_script = root_path(root, FALLBACK_SCRIPT_PATH);
+        if let Some(parent) = fb_script.parent() {
+            fs::create_dir_all(parent).context("create /usr/local/libexec")?;
+        }
+        fs::write(&fb_script, FALLBACK_SCRIPT_SRC).context("write vmon-fallback.sh")?;
+        fs::set_permissions(&fb_script, fs::Permissions::from_mode(0o755))?;
+
+        // 3. Install systemd units
+        let presenter_unit = root_path(root, PRESENTER_UNIT_PATH);
+        if let Some(parent) = presenter_unit.parent() {
+            fs::create_dir_all(parent).context("create /etc/systemd/system")?;
+        }
+        fs::write(&presenter_unit, PRESENTER_SERVICE_SRC)
+            .context("write vmon-presenter.service")?;
+        fs::set_permissions(&presenter_unit, fs::Permissions::from_mode(0o644))?;
+
+        let fallback_unit = root_path(root, FALLBACK_UNIT_PATH);
+        fs::write(&fallback_unit, FALLBACK_SERVICE_SRC)
+            .context("write vmon-fallback.service")?;
+        fs::set_permissions(&fallback_unit, fs::Permissions::from_mode(0o644))?;
+
+        // 4. Install local udev rule template if no template exists yet
+        let local_tpl = root_path(root, UDEV_RULE_TEMPLATE_PATHS[1]);
+        if !root_path(root, UDEV_RULE_TEMPLATE_PATHS[0]).exists() && !local_tpl.exists() {
+            if let Some(parent) = local_tpl.parent() {
+                fs::create_dir_all(parent).context("create /usr/local/share/wayland-virtual-monitors")?;
+            }
+            fs::write(&local_tpl, UDEV_RULE_SRC).context("write udev rule template")?;
+            fs::set_permissions(&local_tpl, fs::Permissions::from_mode(0o644))?;
+        }
+    }
+
+    // Install /etc/vmon/config.toml (preserve existing unless copying user's active config)
+    let sys_cfg = root_path(root, SYSTEM_CONFIG_PATH);
+    if let Some(parent) = sys_cfg.parent() {
+        fs::create_dir_all(parent).context("create /etc/vmon")?;
+    }
+    if let Some(src_cfg) = source_config {
+        if src_cfg.exists() && src_cfg != sys_cfg {
+            fs::copy(src_cfg, &sys_cfg)
+                .with_context(|| format!("copy {} -> {}", src_cfg.display(), sys_cfg.display()))?;
+        }
+    } else if !sys_cfg.exists() {
+        fs::write(&sys_cfg, DEFAULT_CONFIG_SRC).context("write /etc/vmon/config.toml")?;
+    }
+    fs::set_permissions(&sys_cfg, fs::Permissions::from_mode(0o644))?;
+
+    // Install permanent udev rule from /usr/share (or /usr/local/share) template
+    let udev_rule = root_path(root, UDEV_RULE_PATH);
+    if let Some(parent) = udev_rule.parent() {
+        fs::create_dir_all(parent).context("create /etc/udev/rules.d")?;
+    }
+    let _ = fs::remove_file(root_path(root, &format!("{UDEV_RULE_PATH}.disabled")));
+    let udev_content = load_udev_rule_template_in(root);
+    fs::write(&udev_rule, udev_content).context("write 99-vmon-seat.rules")?;
+    fs::set_permissions(&udev_rule, fs::Permissions::from_mode(0o644))?;
+
+    Ok(())
+}
+
+/// Core filesystem uninstallation logic parameterized by `root` for sandboxed testing.
+/// Removes only administrator-installed files in `/etc`, `/run`, and `/usr/local`;
+/// never removes RPM-packaged files under `/usr/lib` or `/usr/share`.
+fn uninstall_system_files_in(root: &Path) {
+    let disabled_rule = format!("{UDEV_RULE_PATH}.disabled");
+    for path in [
+        PRESENTER_UNIT_PATH,
+        FALLBACK_UNIT_PATH,
+        FALLBACK_SCRIPT_PATH,
+        UDEV_RULE_PATH,
+        disabled_rule.as_str(),
+        RAM_UDEV_RULE_PATH,
+    ] {
+        let p = root_path(root, path);
+        if p.exists() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
 /// Install binaries (from `bin_source_dir`), `/etc/vmon/config.toml` (if missing or `source_config`
 /// provided), systemd units, emergency fallback script, and udev seat isolation rule.
-/// Then reloads systemd via D-Bus. Must be run as root.
+/// On an RPM-packaged `/usr` installation, preserves `/usr` binaries/units and installs the
+/// permanent udev rule from `/usr/share/wayland-virtual-monitors/99-vmon-seat.rules`.
+/// Then reloads udev and systemd via D-Bus. Must be run as root.
 pub fn install_system_files(
     bin_source_dir: &Path,
     source_config: Option<&Path>,
@@ -265,60 +436,13 @@ pub fn install_system_files(
         bail!("root privileges required to install system files");
     }
 
-    // 1. Install binaries from bin_source_dir into /usr/local/bin
-    fs::create_dir_all(BIN_DIR).context("create /usr/local/bin")?;
-    for bin_name in ["vmon-presenter", "vmonctl", "vmon-gui"] {
-        let src = bin_source_dir.join(bin_name);
-        if src.exists() {
-            let dst = Path::new(BIN_DIR).join(bin_name);
-            if src != dst {
-                fs::copy(&src, &dst)
-                    .with_context(|| format!("copy {} -> {}", src.display(), dst.display()))?;
-                fs::set_permissions(&dst, fs::Permissions::from_mode(0o755))?;
-            }
-        }
-    }
+    install_system_files_in(Path::new("/"), bin_source_dir, source_config)?;
 
-    // 2. Install /etc/vmon/config.toml (preserve existing unless copying user's active config)
-    let sys_cfg = Path::new(SYSTEM_CONFIG_PATH);
-    if let Some(parent) = sys_cfg.parent() {
-        fs::create_dir_all(parent).context("create /etc/vmon")?;
-    }
-    if let Some(src_cfg) = source_config {
-        if src_cfg.exists() && src_cfg != sys_cfg {
-            fs::copy(src_cfg, sys_cfg)
-                .with_context(|| format!("copy {} -> {}", src_cfg.display(), sys_cfg.display()))?;
-        }
-    } else if !sys_cfg.exists() {
-        fs::write(sys_cfg, DEFAULT_CONFIG_SRC).context("write /etc/vmon/config.toml")?;
-    }
-    fs::set_permissions(sys_cfg, fs::Permissions::from_mode(0o644))?;
+    let _ = Command::new("/usr/bin/udevadm")
+        .args(["control", "--reload-rules"])
+        .status();
 
-    // 3. Install fallback script
-    let fb_script = Path::new(FALLBACK_SCRIPT_PATH);
-    if let Some(parent) = fb_script.parent() {
-        fs::create_dir_all(parent).context("create /usr/local/libexec")?;
-    }
-    fs::write(fb_script, FALLBACK_SCRIPT_SRC).context("write vmon-fallback.sh")?;
-    fs::set_permissions(fb_script, fs::Permissions::from_mode(0o755))?;
-
-    // 4. Install systemd units
-    fs::write(PRESENTER_UNIT_PATH, PRESENTER_SERVICE_SRC)
-        .context("write vmon-presenter.service")?;
-    fs::set_permissions(PRESENTER_UNIT_PATH, fs::Permissions::from_mode(0o644))?;
-    fs::write(FALLBACK_UNIT_PATH, FALLBACK_SERVICE_SRC)
-        .context("write vmon-fallback.service")?;
-    fs::set_permissions(FALLBACK_UNIT_PATH, fs::Permissions::from_mode(0o644))?;
-
-    // 5. Install permanent udev rule (and clear any prior .disabled fallback file)
-    if let Some(parent) = Path::new(UDEV_RULE_PATH).parent() {
-        fs::create_dir_all(parent).context("create /etc/udev/rules.d")?;
-    }
-    let _ = fs::remove_file(format!("{UDEV_RULE_PATH}.disabled"));
-    fs::write(UDEV_RULE_PATH, UDEV_RULE_SRC).context("write 99-vmon-seat.rules")?;
-    fs::set_permissions(UDEV_RULE_PATH, fs::Permissions::from_mode(0o644))?;
-
-    // 6. Install Hermes-KMS kernel module via DKMS if not already installed in /lib/modules
+    // Install Hermes-KMS kernel module via DKMS if not already installed in /lib/modules
     let mut mod_installed = Command::new("/usr/sbin/modinfo")
         .arg("hermes_kms")
         .output()
@@ -356,22 +480,22 @@ pub fn install_system_files(
         }
     }
 
-    // 7. Reload systemd via D-Bus and optionally enable on boot
+    // Reload systemd via D-Bus and optionally enable on boot
     let _ = reload_daemon();
     if enable_on_boot {
         let _ = enable_unit(PROD_UNIT);
     }
 
     if mod_installed {
-        Ok("Installed binaries, Hermes-KMS DKMS module, systemd units, udev rule, and reloaded systemd. Reboot to activate."
+        Ok("Installed permanent udev rule, systemd integration, and verified Hermes-KMS DKMS module. Reboot to activate."
             .to_string())
     } else {
-        Ok("Installed binaries, systemd units, and udev rule. Hermes-KMS module still needs `sudo make install-dkms` before rebooting."
+        Ok("Installed permanent udev rule and systemd integration. Hermes-KMS module still needs DKMS installation before rebooting."
             .to_string())
     }
 }
 
-/// Remove installed systemd units, fallback script, and udev seat rule, and reload systemd.
+/// Remove installed systemd units, fallback script, and udev seat rule, and reload systemd/udev.
 /// Must be run as root.
 pub fn uninstall_system_files() -> Result<String> {
     if !is_root() {
@@ -379,20 +503,12 @@ pub fn uninstall_system_files() -> Result<String> {
     }
 
     let _ = disable_unit(PROD_UNIT);
-    for path in [
-        PRESENTER_UNIT_PATH,
-        FALLBACK_UNIT_PATH,
-        FALLBACK_SCRIPT_PATH,
-        UDEV_RULE_PATH,
-        RAM_UDEV_RULE_PATH,
-    ] {
-        let p = Path::new(path);
-        if p.exists() {
-            let _ = fs::remove_file(p);
-        }
-    }
+    uninstall_system_files_in(Path::new("/"));
+    let _ = Command::new("/usr/bin/udevadm")
+        .args(["control", "--reload-rules"])
+        .status();
     let _ = reload_daemon();
-    Ok("Removed systemd units, fallback script, and udev seat rule, and reloaded systemd."
+    Ok("Disabled permanent boot mode, removed udev seat rule, and reloaded systemd."
         .to_string())
 }
 
@@ -446,11 +562,12 @@ pub fn start_ram_test(bin_source_dir: &Path, config_path: &Path) -> Result<Strin
             .status();
     }
 
-    // 2. Write RAM-only udev rule in /run/udev/rules.d/
+    // 2. Write RAM-only udev rule in /run/udev/rules.d/ from the installed template
     if let Some(parent) = Path::new(RAM_UDEV_RULE_PATH).parent() {
         fs::create_dir_all(parent).context("create /run/udev/rules.d")?;
     }
-    fs::write(RAM_UDEV_RULE_PATH, UDEV_RULE_SRC).context("write RAM udev rule")?;
+    let udev_content = load_udev_rule_template();
+    fs::write(RAM_UDEV_RULE_PATH, udev_content).context("write RAM udev rule")?;
     let _ = Command::new("/usr/bin/udevadm")
         .args(["control", "--reload-rules"])
         .status();
@@ -575,4 +692,143 @@ pub fn run_self_privileged(args: &[&str]) -> Result<String> {
     } else {
         out
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_sandbox(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "vmon-systemd-test-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn template_resolution_prefers_usr_share_then_usr_local_then_embedded() {
+        let root = make_sandbox("tpl");
+
+        // Fallback to compiled-in template when neither file exists
+        assert_eq!(load_udev_rule_template_in(&root), UDEV_RULE_SRC);
+
+        // /usr/local/share overrides compiled-in
+        let local_tpl = root_path(&root, UDEV_RULE_TEMPLATE_PATHS[1]);
+        fs::create_dir_all(local_tpl.parent().unwrap()).unwrap();
+        fs::write(&local_tpl, "# local template\n").unwrap();
+        assert_eq!(load_udev_rule_template_in(&root), "# local template\n");
+
+        // /usr/share overrides /usr/local/share
+        let usr_tpl = root_path(&root, UDEV_RULE_TEMPLATE_PATHS[0]);
+        fs::create_dir_all(usr_tpl.parent().unwrap()).unwrap();
+        fs::write(&usr_tpl, "# rpm usr share template\n").unwrap();
+        assert_eq!(
+            load_udev_rule_template_in(&root),
+            "# rpm usr share template\n"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rpm_layout_install_uses_usr_share_template_without_shadowing() {
+        let root = make_sandbox("rpm");
+
+        // Simulate RPM-installed files under /usr
+        for rel in [
+            "usr/bin/vmon-presenter",
+            "usr/bin/vmonctl",
+            "usr/libexec/vmon-fallback.sh",
+            "usr/lib/systemd/system/vmon-presenter.service",
+            "usr/lib/systemd/system/vmon-fallback.service",
+        ] {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, "packaged").unwrap();
+        }
+        let usr_tpl = root_path(&root, UDEV_RULE_TEMPLATE_PATHS[0]);
+        fs::create_dir_all(usr_tpl.parent().unwrap()).unwrap();
+        fs::write(&usr_tpl, "SUBSYSTEM==\"drm\", KERNEL==\"card0\", TAG-=\"seat\"\n").unwrap();
+
+        // Simulate an old .disabled fallback file
+        let disabled = root_path(&root, &format!("{UDEV_RULE_PATH}.disabled"));
+        fs::create_dir_all(disabled.parent().unwrap()).unwrap();
+        fs::write(&disabled, "old").unwrap();
+
+        // Before permanent install: units & binaries are present, udev rule is NOT active
+        let before = probe_fs_in(&root);
+        assert!(before.units_installed);
+        assert!(before.binaries_installed);
+        assert!(!before.udev_permanent);
+
+        // Run permanent install
+        install_system_files_in(&root, &root.join("usr/bin"), None).unwrap();
+
+        // Verify: udev rule copied from /usr/share template, .disabled removed, config created
+        assert!(!disabled.exists());
+        assert_eq!(
+            fs::read_to_string(root_path(&root, UDEV_RULE_PATH)).unwrap(),
+            "SUBSYSTEM==\"drm\", KERNEL==\"card0\", TAG-=\"seat\"\n"
+        );
+        assert!(root_path(&root, SYSTEM_CONFIG_PATH).exists());
+
+        // Verify: did NOT shadow /usr binaries or /usr/lib/systemd units
+        assert!(!root_path(&root, BIN_DIR).join("vmon-presenter").exists());
+        assert!(!root_path(&root, PRESENTER_UNIT_PATH).exists());
+        assert!(!root_path(&root, FALLBACK_SCRIPT_PATH).exists());
+
+        let after = probe_fs_in(&root);
+        assert!(after.units_installed);
+        assert!(after.binaries_installed);
+        assert!(after.udev_permanent);
+        assert!(after.system_config_installed);
+
+        // Uninstall removes /etc/udev/rules.d/99-vmon-seat.rules but preserves RPM-owned /usr files
+        uninstall_system_files_in(&root);
+        assert!(!root_path(&root, UDEV_RULE_PATH).exists());
+        assert!(root_path(&root, SYSTEM_PRESENTER_UNIT_PATH).exists());
+        assert!(root_path(&root, UDEV_RULE_TEMPLATE_PATHS[0]).exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn source_layout_install_populates_usr_local_and_etc() {
+        let root = make_sandbox("src");
+        let bin_src = root.join("build/release");
+        fs::create_dir_all(&bin_src).unwrap();
+        for b in ["vmon-presenter", "vmonctl", "vmon-gui"] {
+            fs::write(bin_src.join(b), "bin").unwrap();
+        }
+
+        install_system_files_in(&root, &bin_src, None).unwrap();
+
+        assert!(root_path(&root, BIN_DIR).join("vmon-presenter").exists());
+        assert!(root_path(&root, BIN_DIR).join("vmonctl").exists());
+        assert!(root_path(&root, PRESENTER_UNIT_PATH).exists());
+        assert!(root_path(&root, FALLBACK_UNIT_PATH).exists());
+        assert!(root_path(&root, FALLBACK_SCRIPT_PATH).exists());
+        assert!(root_path(&root, UDEV_RULE_TEMPLATE_PATHS[1]).exists());
+        assert!(root_path(&root, UDEV_RULE_PATH).exists());
+        assert!(root_path(&root, SYSTEM_CONFIG_PATH).exists());
+
+        let probe = probe_fs_in(&root);
+        assert!(probe.units_installed);
+        assert!(probe.binaries_installed);
+        assert!(probe.udev_permanent);
+        assert!(probe.system_config_installed);
+
+        uninstall_system_files_in(&root);
+        assert!(!root_path(&root, PRESENTER_UNIT_PATH).exists());
+        assert!(!root_path(&root, UDEV_RULE_PATH).exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

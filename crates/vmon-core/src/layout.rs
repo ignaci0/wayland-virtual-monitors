@@ -340,6 +340,91 @@ pub fn resolve_overlaps(
     }
 }
 
+/// Expand `monitors[active_idx]` left/right and top/bottom into available gaps within
+/// `(phys_w, phys_h)` without moving or overlapping any other monitor.
+///
+/// Evaluates both horizontal-first and vertical-first expansion orders and chooses the
+/// resulting rectangle with the larger area. Returns `true` if the monitor changed.
+pub fn fill_gaps(
+    monitors: &mut [VirtualMonitorRect],
+    active_idx: usize,
+    phys_w: u32,
+    phys_h: u32,
+) -> bool {
+    if phys_w == 0 || phys_h == 0 || active_idx >= monitors.len() {
+        return false;
+    }
+
+    let orig = monitors[active_idx].clone();
+    let mut base = orig.clone();
+    clamp_to_physical(&mut base, phys_w, phys_h);
+
+    let others: Vec<&VirtualMonitorRect> = monitors
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != active_idx)
+        .map(|(_, m)| m)
+        .collect();
+
+    let expand_h = |mut m: VirtualMonitorRect| -> VirtualMonitorRect {
+        let mut left_limit = 0u32;
+        let mut right_limit = phys_w;
+        let m_right = m.right();
+        let m_bottom = m.bottom();
+        for o in &others {
+            if o.y < m_bottom && o.bottom() > m.y {
+                if o.right() <= m.x {
+                    left_limit = left_limit.max(o.right());
+                } else if o.x >= m_right {
+                    right_limit = right_limit.min(o.x);
+                } else {
+                    left_limit = left_limit.max(m.x);
+                    right_limit = right_limit.min(m_right);
+                }
+            }
+        }
+        let new_x = left_limit.min(m.x);
+        let new_right = right_limit.max(m_right);
+        m.x = new_x;
+        m.width = new_right.saturating_sub(new_x).max(64);
+        m
+    };
+
+    let expand_v = |mut m: VirtualMonitorRect| -> VirtualMonitorRect {
+        let mut top_limit = 0u32;
+        let mut bottom_limit = phys_h;
+        let m_right = m.right();
+        let m_bottom = m.bottom();
+        for o in &others {
+            if o.x < m_right && o.right() > m.x {
+                if o.bottom() <= m.y {
+                    top_limit = top_limit.max(o.bottom());
+                } else if o.y >= m_bottom {
+                    bottom_limit = bottom_limit.min(o.y);
+                } else {
+                    top_limit = top_limit.max(m.y);
+                    bottom_limit = bottom_limit.min(m_bottom);
+                }
+            }
+        }
+        let new_y = top_limit.min(m.y);
+        let new_bottom = bottom_limit.max(m_bottom);
+        m.y = new_y;
+        m.height = new_bottom.saturating_sub(new_y).max(64);
+        m
+    };
+
+    let hv = expand_v(expand_h(base.clone()));
+    let vh = expand_h(expand_v(base));
+
+    let hv_area = hv.width as u64 * hv.height as u64;
+    let vh_area = vh.width as u64 * vh.height as u64;
+    let best = if vh_area > hv_area { vh } else { hv };
+
+    monitors[active_idx] = best;
+    monitors[active_idx] != orig
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -466,5 +551,95 @@ mod tests {
         assert_eq!(res[1].y, 720);
         assert_eq!(res[1].height, 720);
         assert_eq!(res[2].name, "right");
+    }
+
+    #[test]
+    fn fill_gaps_expands_without_moving_or_overlapping_neighbors() {
+        // 1. Single monitor expands to full physical bounds
+        let mut single = vec![VirtualMonitorRect {
+            name: "main".into(),
+            x: 200,
+            y: 100,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 0,
+        }];
+        assert!(fill_gaps(&mut single, 0, 3440, 1440));
+        assert_eq!(
+            (single[0].x, single[0].y, single[0].width, single[0].height),
+            (0, 0, 3440, 1440)
+        );
+        // Second call is a no-op
+        assert!(!fill_gaps(&mut single, 0, 3440, 1440));
+
+        // 2. Three-pane layout with gaps around top-left
+        let mut three = vec![
+            VirtualMonitorRect {
+                name: "left-top".into(),
+                x: 20,
+                y: 50,
+                width: 800,
+                height: 600,
+                refresh_hz: 0,
+            },
+            VirtualMonitorRect {
+                name: "left-bottom".into(),
+                x: 0,
+                y: 720,
+                width: 880,
+                height: 720,
+                refresh_hz: 0,
+            },
+            VirtualMonitorRect {
+                name: "right".into(),
+                x: 880,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                refresh_hz: 0,
+            },
+        ];
+        assert!(fill_gaps(&mut three, 0, 3440, 1440));
+        assert_eq!(
+            (three[0].x, three[0].y, three[0].width, three[0].height),
+            (0, 0, 880, 720)
+        );
+        // Neighbors untouched and non-overlapping
+        assert_eq!(
+            (three[1].x, three[1].y, three[1].width, three[1].height),
+            (0, 720, 880, 720)
+        );
+        assert_eq!(
+            (three[2].x, three[2].y, three[2].width, three[2].height),
+            (880, 0, 2560, 1440)
+        );
+        assert!(!three[0].overlaps(&three[1]));
+        assert!(!three[0].overlaps(&three[2]));
+
+        // 3. Diagonal obstacle: picks larger non-overlapping expansion
+        let mut diag = vec![
+            VirtualMonitorRect {
+                name: "a".into(),
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 400,
+                refresh_hz: 0,
+            },
+            VirtualMonitorRect {
+                name: "b".into(),
+                x: 600,
+                y: 720,
+                width: 1000,
+                height: 720,
+                refresh_hz: 0,
+            },
+        ];
+        assert!(fill_gaps(&mut diag, 0, 3440, 1440));
+        assert_eq!(
+            (diag[0].x, diag[0].y, diag[0].width, diag[0].height),
+            (0, 0, 3440, 720)
+        );
+        assert!(!diag[0].overlaps(&diag[1]));
     }
 }

@@ -1,5 +1,5 @@
 Name:           wayland-virtual-monitors
-Version:        0.1.0
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        DE/WM-agnostic Wayland virtual monitor splitting (Software PBP)
 
@@ -21,6 +21,11 @@ Requires:       libdrm
 Requires:       mesa-libgbm
 Requires:       mesa-libEGL
 Requires:       mesa-libGLES
+Requires(post): systemd
+Requires(preun): systemd
+Requires(postun): systemd
+Obsoletes:      %{name}-systemd < 0.2.0
+Provides:       %{name}-systemd = %{version}-%{release}
 
 %description
 Wayland Virtual Monitors (vmon) implements software Picture-by-Picture (PBP)
@@ -29,8 +34,12 @@ at the Linux DRM/KMS layer using Hermes-KMS so that any Wayland compositor
 of a single physical ultrawide display as independent hardware monitors, with
 10-bit HDR10 passthrough and native refresh rates.
 
-This core package installs only the vmon-presenter daemon, vmonctl CLI,
-default system configuration, and manpages with no boot or udev side effects.
+This core package installs the vmon-presenter daemon, vmonctl CLI, default
+system configuration, manpages, disabled systemd units (vmon-presenter.service
+and vmon-fallback.service), and the udev seat-isolation template under
+%{_datadir}/%{name}/99-vmon-seat.rules with zero boot or udev side effects
+until you explicitly opt into permanent mode (via 'vmonctl system install --enable'
+or vmon-gui).
 
 %package gui
 Summary:        GTK4 graphical layout editor for Wayland Virtual Monitors
@@ -41,22 +50,6 @@ Requires:       gtk4
 Native GTK4 desktop application (styled after GNOME Settings) for visually
 creating, editing, splitting, reordering, and applying virtual monitor layouts,
 plus safe RAM-only test mode and D-Bus systemd management.
-
-%package systemd
-Summary:        Opt-in systemd boot units and udev seat isolation for Wayland Virtual Monitors
-Requires:       %{name} = %{version}-%{release}
-Requires(post): systemd
-Requires(preun): systemd
-Requires(postun): systemd
-
-%description systemd
-Optional boot-time integration for Wayland Virtual Monitors: installs
-vmon-presenter.service, vmon-fallback.service (automatic native-display
-recovery on failure), and /usr/lib/udev/rules.d/99-vmon-seat.rules.
-
-Installing this package does NOT automatically enable vmon-presenter.service;
-test safely first, ensure hermes_kms is installed (e.g. via DKMS), and then
-enable explicitly with 'sudo systemctl enable vmon-presenter.service'.
 
 %prep
 %autosetup -n %{name}-%{version}
@@ -82,21 +75,22 @@ install -Dm644 packaging/vmon-gui.desktop %{buildroot}%{_datadir}/applications/v
 sed -i 's|/usr/local/bin/vmon-gui|%{_bindir}/vmon-gui|g' %{buildroot}%{_datadir}/applications/vmon-gui.desktop
 install -Dm644 docs/man/vmon-gui.1 %{buildroot}%{_mandir}/man1/vmon-gui.1
 
-# Opt-in systemd units, fallback script (pointing to /usr/bin and /usr/libexec), and udev rule
+# Disabled systemd units, fallback script (pointing to /usr/bin and /usr/libexec),
+# and inactive udev seat-isolation template under /usr/share
 install -Dm755 packaging/vmon-fallback.sh %{buildroot}%{_libexecdir}/vmon-fallback.sh
 install -Dm644 packaging/vmon-presenter.service %{buildroot}%{_unitdir}/vmon-presenter.service
 sed -i 's|/usr/local/bin/vmon-presenter|%{_bindir}/vmon-presenter|g' %{buildroot}%{_unitdir}/vmon-presenter.service
 install -Dm644 packaging/vmon-fallback.service %{buildroot}%{_unitdir}/vmon-fallback.service
 sed -i 's|/usr/local/libexec/vmon-fallback.sh|%{_libexecdir}/vmon-fallback.sh|g' %{buildroot}%{_unitdir}/vmon-fallback.service
-install -Dm644 packaging/99-vmon-seat.rules %{buildroot}%{_udevrulesdir}/99-vmon-seat.rules
+install -Dm644 packaging/99-vmon-seat.rules %{buildroot}%{_datadir}/%{name}/99-vmon-seat.rules
 
-%post systemd
+%post
 %systemd_post vmon-presenter.service
 
-%preun systemd
+%preun
 %systemd_preun vmon-presenter.service
 
-%postun systemd
+%postun
 %systemd_postun vmon-presenter.service
 
 %files
@@ -104,6 +98,11 @@ install -Dm644 packaging/99-vmon-seat.rules %{buildroot}%{_udevrulesdir}/99-vmon
 %doc README.md
 %{_bindir}/vmon-presenter
 %{_bindir}/vmonctl
+%{_libexecdir}/vmon-fallback.sh
+%{_unitdir}/vmon-presenter.service
+%{_unitdir}/vmon-fallback.service
+%dir %{_datadir}/%{name}
+%{_datadir}/%{name}/99-vmon-seat.rules
 %dir %{_sysconfdir}/vmon
 %config(noreplace) %{_sysconfdir}/vmon/config.toml
 %{_mandir}/man1/vmonctl.1*
@@ -115,13 +114,19 @@ install -Dm644 packaging/99-vmon-seat.rules %{buildroot}%{_udevrulesdir}/99-vmon
 %{_datadir}/applications/vmon-gui.desktop
 %{_mandir}/man1/vmon-gui.1*
 
-%files systemd
-%{_libexecdir}/vmon-fallback.sh
-%{_unitdir}/vmon-presenter.service
-%{_unitdir}/vmon-fallback.service
-%{_udevrulesdir}/99-vmon-seat.rules
-
 %changelog
+* Tue Dec 29 2026 Ignacio <ignacio@localhost> - 0.2.0-1
+- Merge wayland-virtual-monitors-systemd into the core package (obsoleting
+  wayland-virtual-monitors-systemd < 0.2.0).
+- Ship 99-vmon-seat.rules as an inactive template under
+  /usr/share/wayland-virtual-monitors/99-vmon-seat.rules so installing the RPM
+  has zero boot or udev side effects until permanent mode is opted into.
+- Update vmon-core (used by both vmonctl and vmon-gui) to load the udev rule
+  template from /usr/share and handle RPM /usr layouts without shadowing.
+- Add a Fill button to the vmon-gui Resolution row to expand the selected
+  monitor into available left/right and top/bottom gaps without moving or
+  overlapping other monitors.
+
 * Tue Dec 29 2026 Ignacio <ignacio@localhost> - 0.1.0-1
 - Initial 0.1.0 release with core presenter daemon, vmonctl CLI, GTK4 vmon-gui,
   10-bit HDR10 passthrough, manpages, and opt-in systemd/udev subpackage.

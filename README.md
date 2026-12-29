@@ -80,28 +80,28 @@ sudo make uninstall
 
 ## Building & Installing RPM Packages (Fedora)
 
-Build versioned `0.1.0` binary RPMs and SRPM locally:
+Build versioned `0.2.0` binary RPMs and SRPM locally:
 
 ```bash
 make rpm
 ```
 
-This produces three clean subpackages under `dist/rpmbuild/RPMS/x86_64/`:
-- `wayland-virtual-monitors-0.1.0-1.*.rpm` — core `vmon-presenter`, `vmonctl`, `/etc/vmon/config.toml` (`noreplace`), and manpages (safe to install; zero boot/udev side effects).
-- `wayland-virtual-monitors-gui-0.1.0-1.*.rpm` — GTK4 `vmon-gui`, app launcher entry, and `vmon-gui(1)`.
-- `wayland-virtual-monitors-systemd-0.1.0-1.*.rpm` — opt-in systemd units, emergency fallback, and `/usr/lib/udev/rules.d/99-vmon-seat.rules` (does not auto-enable on install).
+This produces two clean packages under `dist/rpmbuild/RPMS/x86_64/`:
+- `wayland-virtual-monitors-0.2.0-1.*.rpm` — core `vmon-presenter`, `vmonctl`, `/etc/vmon/config.toml` (`noreplace`), manpages, disabled systemd units (`vmon-presenter.service`, `vmon-fallback.service`), and the inactive udev template `/usr/share/wayland-virtual-monitors/99-vmon-seat.rules` (safe to install; zero boot/udev side effects).
+- `wayland-virtual-monitors-gui-0.2.0-1.*.rpm` — GTK4 `vmon-gui`, app launcher entry, and `vmon-gui(1)`.
 
 Safe installation order on Fedora:
 
 ```bash
-# 1. Install core + GUI safely first (no boot/udev changes)
-sudo dnf install dist/rpmbuild/RPMS/x86_64/wayland-virtual-monitors-0.1.0-*.rpm \
-                 dist/rpmbuild/RPMS/x86_64/wayland-virtual-monitors-gui-0.1.0-*.rpm
+# 1. Install core + GUI safely first (zero boot/udev side effects)
+sudo dnf install dist/rpmbuild/RPMS/x86_64/wayland-virtual-monitors-0.2.0-*.rpm \
+                 dist/rpmbuild/RPMS/x86_64/wayland-virtual-monitors-gui-0.2.0-*.rpm
 
 # 2. Test safely via vmon-gui -> Daemon & System -> Start Test Mode
+#    (or: vmonctl system test-start)
 
-# 3. Opt into permanent boot services once verified (with Hermes-KMS installed via DKMS)
-sudo dnf install dist/rpmbuild/RPMS/x86_64/wayland-virtual-monitors-systemd-0.1.0-*.rpm
-sudo systemctl enable vmon-presenter.service
+# 3. Opt into permanent boot mode once verified (with Hermes-KMS installed via DKMS):
+#    Use vmon-gui -> Daemon & System -> Install Permanently, or:
+sudo vmonctl system install --enable
 # Reboot to activate
 ```

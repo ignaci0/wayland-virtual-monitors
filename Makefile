@@ -1,4 +1,4 @@
-VERSION         := 0.1.0
+VERSION         := 0.2.0
 NAME            := wayland-virtual-monitors
 PREFIX          ?= /usr/local
 MANDIR          ?= $(PREFIX)/share/man
@@ -35,6 +35,7 @@ install:
 	$(INSTALL) -Dm755 target/release/vmonctl "$(DESTDIR)$(PREFIX)/bin/vmonctl"
 	$(INSTALL) -Dm755 target/release/vmon-gui "$(DESTDIR)$(PREFIX)/bin/vmon-gui"
 	$(INSTALL) -Dm644 packaging/vmon-gui.desktop "$(DESTDIR)$(PREFIX)/share/applications/vmon-gui.desktop"
+	$(INSTALL) -Dm644 packaging/99-vmon-seat.rules "$(DESTDIR)$(PREFIX)/share/$(NAME)/99-vmon-seat.rules"
 	$(INSTALL) -Dm644 docs/man/vmonctl.1 "$(DESTDIR)$(MANDIR)/man1/vmonctl.1"
 	$(INSTALL) -Dm644 docs/man/vmon-gui.1 "$(DESTDIR)$(MANDIR)/man1/vmon-gui.1"
 	$(INSTALL) -Dm644 docs/man/vmon.conf.5 "$(DESTDIR)$(MANDIR)/man5/vmon.conf.5"
@@ -95,6 +96,8 @@ uninstall: uninstall-services
 	rm -f "$(DESTDIR)$(PREFIX)/bin/vmonctl"
 	rm -f "$(DESTDIR)$(PREFIX)/bin/vmon-gui"
 	rm -f "$(DESTDIR)$(PREFIX)/share/applications/vmon-gui.desktop"
+	rm -f "$(DESTDIR)$(PREFIX)/share/$(NAME)/99-vmon-seat.rules"
+	rmdir --ignore-fail-on-non-empty "$(DESTDIR)$(PREFIX)/share/$(NAME)" 2>/dev/null || true
 	rm -f "$(DESTDIR)$(MANDIR)/man1/vmonctl.1"
 	rm -f "$(DESTDIR)$(MANDIR)/man1/vmon-gui.1"
 	rm -f "$(DESTDIR)$(MANDIR)/man5/vmon.conf.5"

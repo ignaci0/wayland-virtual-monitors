@@ -19,7 +19,7 @@ use vmon_core::client::{DaemonStatus, VmonClient};
 use vmon_core::config::{LayoutProfile, VirtualMonitorRect, VmonConfig};
 use vmon_core::ipc::SplitDirection;
 use vmon_core::layout::{
-    clamp_to_physical, format_aspect_ratio, resize_to_aspect, resolve_overlaps,
+    clamp_to_physical, fill_gaps, format_aspect_ratio, resize_to_aspect, resolve_overlaps,
     split_monitor_in_list, AspectLock,
 };
 use vmon_core::systemd;
@@ -588,9 +588,14 @@ fn build_ui(app: &Application) {
     let size_box = GtkBox::new(Orientation::Horizontal, 8);
     let spin_w = SpinButton::with_range(64.0, 3440.0, 10.0);
     let spin_h = SpinButton::with_range(64.0, 1440.0, 10.0);
+    let btn_fill_gaps = Button::with_label("Fill");
+    btn_fill_gaps.set_tooltip_text(Some(
+        "Expand left/right and top/bottom into available gaps without moving or overlapping other monitors",
+    ));
     size_box.append(&spin_w);
     size_box.append(&Label::new(Some("×")));
     size_box.append(&spin_h);
+    size_box.append(&btn_fill_gaps);
     let btn_reset_size = make_reset_button("Rollback resolution to saved value");
     inspector_list.append(&make_pref_row_with_reset(
         "Resolution",
@@ -1498,6 +1503,30 @@ fn build_ui(app: &Application) {
                 st.dirty = true;
                 drop(st);
                 sync_ui();
+            }
+        });
+    }
+
+    // Fill available gaps around the selected monitor without moving or overlapping others
+    {
+        let state = Rc::clone(&state);
+        let populate_inspector = Rc::clone(&populate_inspector);
+        let canvas_ref = canvas.clone();
+        btn_fill_gaps.connect_clicked(move |_| {
+            let mut st = state.borrow_mut();
+            let Some(idx) = st.selected_idx else {
+                return;
+            };
+            let (pw, ph) = (st.phys_width, st.phys_height);
+            if fill_gaps(&mut st.draft_monitors, idx, pw, ph) {
+                let editing = st.editing_layout.clone();
+                let mons = st.draft_monitors.clone();
+                if let Some(prof) = st.preset_profiles.get_mut(&editing) {
+                    prof.monitors = mons;
+                }
+                st.dirty = true;
+                populate_inspector(&st);
+                canvas_ref.queue_draw();
             }
         });
     }
