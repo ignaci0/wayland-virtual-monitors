@@ -15,7 +15,7 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use tracing::{error, info, warn};
 
-use vmon_core::config::{LayoutProfile, VirtualMonitorRect, VmonConfig};
+use vmon_core::config::{LayoutProfile, VirtualMonitorRect, VmonConfig, MAX_VIRTUAL_OUTPUTS};
 use vmon_core::ipc::{
     read_message, write_message, IpcRequest, IpcResponse, LayoutSummary, OutputStatus,
 };
@@ -351,6 +351,15 @@ fn spawn_ipc_server(
     Ok(handle)
 }
 
+fn effective_max_outputs(state: &RuntimeState) -> u32 {
+    state
+        .hermes
+        .caps
+        .output_count
+        .min(state.config.virtual_driver.max_outputs)
+        .min(MAX_VIRTUAL_OUTPUTS)
+}
+
 fn handle_ipc_request(
     req: IpcRequest,
     shared: &Arc<Mutex<RuntimeState>>,
@@ -388,6 +397,7 @@ fn handle_ipc_request(
                 hermes_card: state.hermes.card_node.clone(),
                 hermes_render_node: state.hermes.render_node.clone(),
                 presents_total: state.presents_total.load(Ordering::Relaxed),
+                max_outputs: effective_max_outputs(&state),
                 outputs,
             }
         }
@@ -421,6 +431,15 @@ fn handle_ipc_request(
                 };
             };
             let profile = raw_profile.resolved(state.phys_info.width, state.phys_info.height);
+            let max_outputs = effective_max_outputs(&state) as usize;
+            if profile.monitors.len() > max_outputs {
+                return IpcResponse::Error {
+                    message: format!(
+                        "layout '{name}' defines {} monitors, exceeding live max_outputs ({max_outputs})",
+                        profile.monitors.len()
+                    ),
+                };
+            }
             if let Err(err) = state.config.validate_layout(
                 &name,
                 &profile,
@@ -452,6 +471,15 @@ fn handle_ipc_request(
                 description: "ad-hoc custom layout".to_string(),
                 monitors,
             };
+            let max_outputs = effective_max_outputs(&state) as usize;
+            if profile.monitors.len() > max_outputs {
+                return IpcResponse::Error {
+                    message: format!(
+                        "custom layout defines {} monitors, exceeding live max_outputs ({max_outputs})",
+                        profile.monitors.len()
+                    ),
+                };
+            }
             if let Err(err) = state.config.validate_layout(
                 "custom",
                 &profile,
@@ -492,11 +520,7 @@ fn handle_ipc_request(
                 .iter()
                 .map(|s| s.rect.clone())
                 .collect();
-            let max_outputs = state
-                .hermes
-                .caps
-                .output_count
-                .min(state.config.virtual_driver.max_outputs) as usize;
+            let max_outputs = effective_max_outputs(&state) as usize;
             let (orig_name, monitors) = match split_monitor_in_list(
                 &current,
                 &target,

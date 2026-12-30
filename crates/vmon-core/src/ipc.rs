@@ -75,6 +75,8 @@ pub enum IpcResponse {
         hermes_card: String,
         hermes_render_node: String,
         presents_total: u64,
+        #[serde(default)]
+        max_outputs: u32,
         outputs: Vec<OutputStatus>,
     },
     Layouts {

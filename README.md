@@ -7,6 +7,16 @@ Desktop-environment and window-manager agnostic virtual monitor splitting ("Soft
 
 > **Wayland & Xorg Support:** Although built primarily to solve the lack of compositor-agnostic monitor splitting on **Wayland** (GNOME/Mutter, KDE/KWin, Sway, Hyprland, Niri, COSMIC), **Xorg is also supported** (in SDR mode via Xorg's `modesetting` driver) because virtual monitors are exposed at the Linux DRM/KMS layer below the display server.
 
+## Limitations
+
+- ❌ **Single physical monitor per GPU (no same-GPU multi-monitor support yet):**
+  - `99-vmon-seat.rules` isolates the **entire** DRM card (`KERNEL=="cardN"`) from `seat0`, and `vmon-presenter` currently drives only **one** physical connector/CRTC. Any other physical monitors plugged into that same GPU will be hidden from your desktop compositor and remain blank.
+  - ⚠️ **Laptops with a single GPU:** An external monitor plugged into the same GPU will stay blank ("No Signal") while logged in. On reboot with `connector = "auto"`, `vmon-presenter` picks the first connected output reported by DRM (which could be either `eDP-1` or the external monitor, leaving the other black). If you pin a specific external connector and later unplug it, `vmon-presenter` fails to start and `vmon-fallback.service` automatically disables the udev rule to restore the native display.
+  - ℹ️ **Multi-GPU setups** (e.g. iGPU + dGPU, or laptops with an external port wired to the dGPU) can partially work if you isolate only the GPU driving the monitor you want to split and explicitly set `[physical] card` and `connector` in `/etc/vmon/config.toml` (`"auto"` picks the first non-Hermes card/connector with a connected display). Monitors on the other GPU continue to be driven normally alongside the virtual outputs.
+- ℹ️ **Maximum of 8 virtual monitors per virtual card:**
+  - Hermes-KMS enforces a hard cap of **8** outputs per virtual DRM card (`HERMES_KMS_MAX_OUTPUTS = 8`). Because `vmon-presenter` creates a single configfs virtual card, a single instance can expose at most **8** virtual monitors (**4** by default via `virtual_driver.max_outputs`).
+  - The output count is fixed when the virtual card is created, so changing `virtual_driver.max_outputs` requires restarting `vmon-presenter`. Both `vmon-gui` and `vmonctl` enforce this limit and cannot create more virtual monitors than allowed.
+
 ## Screenshots
 
 ### Dual Virtual Monitor Layout (`Right 16:9`)
@@ -105,3 +115,7 @@ sudo dnf install dist/rpmbuild/RPMS/x86_64/wayland-virtual-monitors-0.2.1-*.rpm 
 sudo vmonctl system install --enable
 # Reboot to activate
 ```
+
+## Backlog
+
+- [ ] **Multiple physical monitor support:** Support systems with multiple physical monitors attached to the same GPU (or split across multiple GPUs) — manage multiple CRTCs/connectors inside `vmon-presenter` so unsplit monitors pass through normally and/or each physical display can have its own virtual layout.

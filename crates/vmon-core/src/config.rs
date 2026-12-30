@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const DEFAULT_SOCKET_PATH: &str = "/run/vmon/presenter.sock";
+/// Hard per-card virtual output limit enforced by Hermes-KMS (`HERMES_KMS_MAX_OUTPUTS`).
+pub const MAX_VIRTUAL_OUTPUTS: u32 = 8;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -332,9 +334,11 @@ impl VmonConfig {
             )));
         }
 
-        if self.virtual_driver.max_outputs == 0 || self.virtual_driver.max_outputs > 8 {
+        if self.virtual_driver.max_outputs == 0
+            || self.virtual_driver.max_outputs > MAX_VIRTUAL_OUTPUTS
+        {
             return Err(ConfigError::Validation(format!(
-                "virtual_driver.max_outputs must be in 1..=8 (got {})",
+                "virtual_driver.max_outputs must be in 1..={MAX_VIRTUAL_OUTPUTS} (got {})",
                 self.virtual_driver.max_outputs
             )));
         }
@@ -619,5 +623,38 @@ height = 0
         let mut bad = cfg.clone();
         bad.virtual_driver.configfs_group = "../escape".to_string();
         assert!(bad.validate().unwrap_err().to_string().contains("configfs_group"));
+    }
+
+    #[test]
+    fn enforces_hermes_max_virtual_outputs_limit() {
+        let base_toml = r#"
+default_layout = "fs"
+[physical]
+width = 3440
+height = 1440
+[virtual_driver]
+max_outputs = 9
+[layouts.fs]
+[[layouts.fs.monitors]]
+name = "main"
+x = 0
+y = 0
+width = 0
+height = 0
+"#;
+        let cfg: VmonConfig = toml::from_str(base_toml).unwrap();
+        assert!(cfg
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("1..=8"));
+
+        let mut zero_cfg = cfg.clone();
+        zero_cfg.virtual_driver.max_outputs = 0;
+        assert!(zero_cfg
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("1..=8"));
     }
 }

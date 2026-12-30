@@ -4,7 +4,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use vmon_core::client::VmonClient;
-use vmon_core::config::DEFAULT_SOCKET_PATH;
+use vmon_core::config::{DEFAULT_SOCKET_PATH, MAX_VIRTUAL_OUTPUTS};
 use vmon_core::ipc::SplitDirection;
 use vmon_core::layout::parse_monitor_spec;
 use vmon_core::systemd;
@@ -143,7 +143,11 @@ fn main() -> Result<()> {
             );
             println!("Layout:     {}", st.active_layout);
             println!("Presents:   {}", st.presents_total);
-            println!("Outputs:");
+            if st.max_outputs > 0 {
+                println!("Outputs ({}/{}):", st.outputs.len(), st.max_outputs);
+            } else {
+                println!("Outputs:");
+            }
             for o in st.outputs {
                 println!(
                     "  [{}] {:<12} {}x{}+{}+{}  frames={}  cursor={}",
@@ -180,6 +184,12 @@ fn main() -> Result<()> {
             println!("{}", client.split_monitor(target, direction.into(), ratio)?);
         }
         Commands::Apply { specs } => {
+            if specs.len() > MAX_VIRTUAL_OUTPUTS as usize {
+                anyhow::bail!(
+                    "cannot apply {} virtual monitors: Hermes-KMS supports at most {MAX_VIRTUAL_OUTPUTS} virtual monitors per card",
+                    specs.len()
+                );
+            }
             let monitors = specs
                 .iter()
                 .enumerate()

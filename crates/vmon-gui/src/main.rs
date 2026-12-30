@@ -17,7 +17,7 @@ use gtk4::{
 };
 
 use vmon_core::client::{DaemonStatus, VmonClient};
-use vmon_core::config::{LayoutProfile, VirtualMonitorRect, VmonConfig};
+use vmon_core::config::{LayoutProfile, VirtualMonitorRect, VmonConfig, MAX_VIRTUAL_OUTPUTS};
 use vmon_core::ipc::SplitDirection;
 use vmon_core::layout::{
     clamp_to_physical, fill_gaps, format_aspect_ratio, resize_to_aspect, resolve_overlaps,
@@ -100,7 +100,8 @@ impl AppState {
 
         match VmonConfig::from_file(&self.config_path) {
             Ok(cfg) => {
-                self.max_outputs = cfg.virtual_driver.max_outputs as usize;
+                self.max_outputs = (cfg.virtual_driver.max_outputs.clamp(1, MAX_VIRTUAL_OUTPUTS))
+                    as usize;
                 if self.daemon_status.is_none()
                     && cfg.physical.width > 0
                     && cfg.physical.height > 0
@@ -152,6 +153,11 @@ impl AppState {
                 if self.daemon_status.is_some() {
                     errors.push(format!("list_layouts failed: {err}"));
                 }
+            }
+        }
+        if let Some(ref ds) = self.daemon_status {
+            if ds.max_outputs > 0 {
+                self.max_outputs = ds.max_outputs.clamp(1, MAX_VIRTUAL_OUTPUTS) as usize;
             }
         }
         self.last_error = if errors.is_empty() {
@@ -1130,6 +1136,30 @@ fn build_ui(app: &Application) {
         })
     };
 
+    // Keep Add Monitor / Split buttons synced with the virtual output limit (Hermes-KMS cap: 8).
+    let update_output_limit_buttons: Rc<dyn Fn(usize, usize)> = {
+        let btn_add_mon = btn_add_mon.clone();
+        let btn_split_h = btn_split_h.clone();
+        let btn_split_v = btn_split_v.clone();
+        Rc::new(move |count: usize, max_outputs: usize| {
+            let limit = max_outputs.clamp(1, MAX_VIRTUAL_OUTPUTS as usize);
+            let can_add = count < limit;
+            btn_add_mon.set_sensitive(can_add);
+            btn_split_h.set_sensitive(can_add);
+            btn_split_v.set_sensitive(can_add);
+            let tip = if can_add {
+                format!("{count}/{limit} virtual monitors used (Hermes-KMS max: {MAX_VIRTUAL_OUTPUTS} per card)")
+            } else {
+                format!(
+                    "Limit reached: {count}/{limit} virtual monitors (Hermes-KMS max: {MAX_VIRTUAL_OUTPUTS} per card)"
+                )
+            };
+            btn_add_mon.set_tooltip_text(Some(&tip));
+            btn_split_h.set_tooltip_text(Some(&tip));
+            btn_split_v.set_tooltip_text(Some(&tip));
+        })
+    };
+
     // Full UI sync helper (rebuilds left sidebar layouts list + header + system info)
     let sync_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
     let sync_ui: Rc<dyn Fn()> = {
@@ -1137,6 +1167,7 @@ fn build_ui(app: &Application) {
         let sync_slot_inner = Rc::clone(&sync_slot);
         let rebuilding_sidebar = Rc::clone(&rebuilding_sidebar);
         let populate_inspector = Rc::clone(&populate_inspector);
+        let update_output_limit_buttons = Rc::clone(&update_output_limit_buttons);
         let subtitle_lbl = subtitle_lbl.clone();
         let test_section_box = test_section_box.clone();
         let test_title_lbl = test_title_lbl.clone();
@@ -1158,7 +1189,7 @@ fn build_ui(app: &Application) {
         Rc::new(move || {
             // Snapshot state and release the RefCell borrow before running D-Bus probes
             // or mutating GTK widgets (prevents re-entrant RefCell borrow panics).
-            let (subtitle_text, layout_rows, editing_layout, phys_w, phys_h, selected_mon) = {
+            let (subtitle_text, layout_rows, editing_layout, phys_w, phys_h, selected_mon, draft_count, max_outputs) = {
                 let st = state.borrow();
                 let subtitle_text = if let Some(ref err) = st.last_error {
                     err.clone()
@@ -1192,6 +1223,8 @@ fn build_ui(app: &Application) {
                     st.phys_width,
                     st.phys_height,
                     selected_mon,
+                    st.draft_monitors.len(),
+                    st.max_outputs,
                 )
             };
 
@@ -1402,6 +1435,7 @@ fn build_ui(app: &Application) {
                 snap_state.selected_idx = None;
             }
             populate_inspector(&snap_state);
+            update_output_limit_buttons(draft_count, max_outputs);
             canvas.queue_draw();
         })
     };
@@ -1440,6 +1474,7 @@ fn build_ui(app: &Application) {
         let state = Rc::clone(&state);
         let rebuilding_sidebar = Rc::clone(&rebuilding_sidebar);
         let populate_inspector = Rc::clone(&populate_inspector);
+        let update_output_limit_buttons = Rc::clone(&update_output_limit_buttons);
         let system_sidebar_list = system_sidebar_list.clone();
         let stack = stack.clone();
         let canvas = canvas.clone();
@@ -1467,6 +1502,7 @@ fn build_ui(app: &Application) {
                     .map(|saved| saved.monitors != st.draft_monitors)
                     .unwrap_or(true);
                 populate_inspector(&st);
+                update_output_limit_buttons(st.draft_monitors.len(), st.max_outputs);
                 canvas.queue_draw();
             }
             stack.set_visible_child_name("displays");
@@ -1942,10 +1978,10 @@ fn build_ui(app: &Application) {
         btn_add_mon.connect_clicked(move |_| {
             let cap_err = {
                 let mut st = state.borrow_mut();
-                if st.draft_monitors.len() >= st.max_outputs {
+                let max_outputs = st.max_outputs.clamp(1, MAX_VIRTUAL_OUTPUTS as usize);
+                if st.draft_monitors.len() >= max_outputs {
                     Some(format!(
-                        "Cannot add monitor: max_outputs ({}) reached.",
-                        st.max_outputs
+                        "Cannot add monitor: limit of {max_outputs} reached (Hermes-KMS max: {MAX_VIRTUAL_OUTPUTS} per card)."
                     ))
                 } else {
                     let n = st.draft_monitors.len();
@@ -2022,14 +2058,22 @@ fn build_ui(app: &Application) {
                 subtitle_lbl.set_text("Layout name cannot be empty.");
                 return;
             }
-            let (read_path, old_name, monitors) = {
+            let (read_path, old_name, monitors, max_outputs) = {
                 let st = state.borrow();
                 (
                     st.config_path.clone(),
                     st.editing_layout.clone(),
                     st.draft_monitors.clone(),
+                    st.max_outputs.clamp(1, MAX_VIRTUAL_OUTPUTS as usize),
                 )
             };
+            if monitors.len() > max_outputs {
+                subtitle_lbl.set_text(&format!(
+                    "Cannot save: {count} monitors exceed limit of {max_outputs} (Hermes-KMS max: {MAX_VIRTUAL_OUTPUTS} per card).",
+                    count = monitors.len()
+                ));
+                return;
+            }
             if let Err(err) = validate_monitor_names(&monitors) {
                 subtitle_lbl.set_text(&err);
                 return;
@@ -2190,7 +2234,7 @@ fn build_ui(app: &Application) {
         let sync_ui = Rc::clone(&sync_ui);
         let subtitle_lbl = subtitle_lbl.clone();
         btn_apply_live.connect_clicked(move |_| {
-            let (client, layout_name, monitors, is_dirty, is_saved) = {
+            let (client, layout_name, monitors, is_dirty, is_saved, max_outputs) = {
                 let st = state.borrow();
                 (
                     st.client.clone(),
@@ -2198,8 +2242,16 @@ fn build_ui(app: &Application) {
                     st.draft_monitors.clone(),
                     st.dirty,
                     st.saved_profiles.contains_key(&st.editing_layout),
+                    st.max_outputs.clamp(1, MAX_VIRTUAL_OUTPUTS as usize),
                 )
             };
+            if monitors.len() > max_outputs {
+                subtitle_lbl.set_text(&format!(
+                    "Apply failed: {count} monitors exceed limit of {max_outputs} (Hermes-KMS max: {MAX_VIRTUAL_OUTPUTS} per card).",
+                    count = monitors.len()
+                ));
+                return;
+            }
             if let Err(err) = validate_monitor_names(&monitors) {
                 subtitle_lbl.set_text(&err);
                 return;

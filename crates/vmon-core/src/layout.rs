@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 
-use crate::config::VirtualMonitorRect;
+use crate::config::{VirtualMonitorRect, MAX_VIRTUAL_OUTPUTS};
 use crate::ipc::SplitDirection;
 
 /// Parse a monitor specification string in `[name=]WxH+X+Y` format.
@@ -73,9 +73,14 @@ pub fn split_monitor_in_list(
     if !(0.1..=0.9).contains(&ratio) {
         bail!("split ratio must be between 0.1 and 0.9 (got {ratio})");
     }
-    if max_outputs > 0 && monitors.len() >= max_outputs {
+    let effective_max = if max_outputs == 0 {
+        MAX_VIRTUAL_OUTPUTS as usize
+    } else {
+        max_outputs.min(MAX_VIRTUAL_OUTPUTS as usize)
+    };
+    if monitors.len() >= effective_max {
         bail!(
-            "cannot split: layout already has {} monitors (max_outputs = {max_outputs})",
+            "cannot split: layout already has {} monitors (max_outputs = {effective_max})",
             monitors.len()
         );
     }
@@ -600,6 +605,24 @@ mod tests {
         ];
         let err = split_monitor_in_list(&base, "a", SplitDirection::Vertical, 0.5, 2).unwrap_err();
         assert!(err.to_string().contains("max_outputs"), "got: {err}");
+
+        // Even when caller passes 0 or a value above MAX_VIRTUAL_OUTPUTS, the Hermes-KMS cap applies.
+        let eight: Vec<VirtualMonitorRect> = (0..MAX_VIRTUAL_OUTPUTS)
+            .map(|i| VirtualMonitorRect {
+                name: format!("m-{i}"),
+                x: i * 200,
+                y: 0,
+                width: 200,
+                height: 600,
+                refresh_hz: 0,
+            })
+            .collect();
+        let err_zero =
+            split_monitor_in_list(&eight, "m-0", SplitDirection::Vertical, 0.5, 0).unwrap_err();
+        assert!(err_zero.to_string().contains("max_outputs = 8"), "got: {err_zero}");
+        let err_high =
+            split_monitor_in_list(&eight, "m-0", SplitDirection::Vertical, 0.5, 99).unwrap_err();
+        assert!(err_high.to_string().contains("max_outputs = 8"), "got: {err_high}");
     }
 
     #[test]

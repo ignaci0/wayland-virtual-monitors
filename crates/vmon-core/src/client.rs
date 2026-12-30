@@ -23,6 +23,7 @@ pub struct DaemonStatus {
     pub hermes_card: String,
     pub hermes_render_node: String,
     pub presents_total: u64,
+    pub max_outputs: u32,
     pub outputs: Vec<OutputStatus>,
 }
 
@@ -79,6 +80,7 @@ impl VmonClient {
                 hermes_card,
                 hermes_render_node,
                 presents_total,
+                max_outputs,
                 outputs,
             } => Ok(DaemonStatus {
                 physical_card,
@@ -90,6 +92,7 @@ impl VmonClient {
                 hermes_card,
                 hermes_render_node,
                 presents_total,
+                max_outputs,
                 outputs,
             }),
             IpcResponse::Error { message } => bail!("{message}"),
