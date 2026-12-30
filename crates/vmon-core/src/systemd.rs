@@ -47,6 +47,9 @@ pub const UDEV_RULE_TEMPLATE_PATHS: &[&str] = &[
 pub const SYSTEM_CONFIG_PATH: &str = "/etc/vmon/config.toml";
 pub const BIN_DIR: &str = "/usr/local/bin";
 pub const SYSTEM_BIN_DIR: &str = "/usr/bin";
+pub const GDM_SEAT0_CONFIG_DIR: &str = "/var/lib/gdm/seat0/config";
+pub const GDM_LEGACY_CONFIG_DIR: &str = "/var/lib/gdm/.config";
+pub const GDM_CONFIG_DIRS: &[&str] = &[GDM_SEAT0_CONFIG_DIR, GDM_LEGACY_CONFIG_DIR];
 
 const PRESENTER_SERVICE_SRC: &str = include_str!("../../../packaging/vmon-presenter.service");
 const FALLBACK_SERVICE_SRC: &str = include_str!("../../../packaging/vmon-fallback.service");
@@ -636,6 +639,174 @@ pub fn install_system_files(
     }
 }
 
+/// Status of the GDM-only `monitors.xml` configuration (scoped strictly to GDM;
+/// ignored by user sessions, KDE/SDDM, Sway, Hyprland, and other desktops).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GdmMonitorsStatus {
+    pub available: bool,
+    pub synced: bool,
+    pub target_path: Option<PathBuf>,
+}
+
+/// Return the current user's GNOME/Mutter `monitors.xml` path
+/// (`$XDG_CONFIG_HOME/monitors.xml` when absolute, else `~/.config/monitors.xml`).
+pub fn user_monitors_xml_path() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let p = PathBuf::from(xdg);
+        if p.is_absolute() {
+            return Some(p.join("monitors.xml"));
+        }
+    }
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".config/monitors.xml"))
+}
+
+fn resolve_gdm_monitors_target_in(root: &Path) -> Option<PathBuf> {
+    for dir in GDM_CONFIG_DIRS {
+        let p = root_path(root, dir);
+        if p.is_dir() {
+            return Some(p.join("monitors.xml"));
+        }
+    }
+    None
+}
+
+/// Probe whether a GDM config directory exists and whether `monitors.xml` is installed there.
+pub fn gdm_monitors_status() -> GdmMonitorsStatus {
+    gdm_monitors_status_in(Path::new("/"))
+}
+
+fn gdm_monitors_status_in(root: &Path) -> GdmMonitorsStatus {
+    match resolve_gdm_monitors_target_in(root) {
+        Some(target_path) => GdmMonitorsStatus {
+            available: true,
+            synced: target_path.exists(),
+            target_path: Some(target_path),
+        },
+        None => GdmMonitorsStatus {
+            available: false,
+            synced: false,
+            target_path: None,
+        },
+    }
+}
+
+fn sync_gdm_monitors_xml_in(root: &Path, source_xml: &Path, apply_chown: bool) -> Result<PathBuf> {
+    let meta = fs::metadata(source_xml)
+        .with_context(|| format!("failed to access source monitors.xml: {}", source_xml.display()))?;
+    if !meta.is_file() {
+        bail!("source monitors.xml is not a regular file: {}", source_xml.display());
+    }
+    let content = fs::read_to_string(source_xml)
+        .with_context(|| format!("failed to read source monitors.xml: {}", source_xml.display()))?;
+    if !content.contains("<monitors") {
+        bail!(
+            "source file does not appear to be a valid Mutter monitors.xml: {}",
+            source_xml.display()
+        );
+    }
+
+    let target_path = resolve_gdm_monitors_target_in(root).ok_or_else(|| {
+        anyhow::anyhow!(
+            "no GDM config directory found (checked {})",
+            GDM_CONFIG_DIRS.join(", ")
+        )
+    })?;
+    let target_dir = target_path
+        .parent()
+        .context("GDM monitors.xml target path has no parent directory")?;
+
+    // Preserve the exact owner/group of the GDM config directory (on GNOME 49+/51,
+    // /var/lib/gdm/seat0/config is owned by the dynamic greeter UID, not static `gdm`).
+    use std::os::unix::fs::MetadataExt;
+    let dir_meta = fs::metadata(target_dir)
+        .with_context(|| format!("failed to stat {}", target_dir.display()))?;
+    let (dir_uid, dir_gid) = (dir_meta.uid(), dir_meta.gid());
+
+    let tmp_path = target_dir.join(format!(".monitors.xml.tmp.{}", std::process::id()));
+    let write_res = (|| -> Result<()> {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp_path)
+            .with_context(|| format!("create temp file {}", tmp_path.display()))?;
+        f.write_all(content.as_bytes())
+            .with_context(|| format!("write temp file {}", tmp_path.display()))?;
+        f.sync_all()
+            .with_context(|| format!("sync temp file {}", tmp_path.display()))?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644))
+            .with_context(|| format!("chmod temp file {}", tmp_path.display()))?;
+        if apply_chown {
+            if let Ok(cpath) = std::ffi::CString::new(tmp_path.to_string_lossy().as_bytes()) {
+                let rc = unsafe { libc::chown(cpath.as_ptr(), dir_uid, dir_gid) };
+                if rc != 0 {
+                    return Err(anyhow::Error::from(std::io::Error::last_os_error()).context(
+                        format!("chown {} to {dir_uid}:{dir_gid}", tmp_path.display()),
+                    ));
+                }
+            }
+        }
+        fs::rename(&tmp_path, &target_path).with_context(|| {
+            format!(
+                "rename {} -> {}",
+                tmp_path.display(),
+                target_path.display()
+            )
+        })?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(target_path)
+}
+
+fn remove_gdm_monitors_xml_in(root: &Path) -> Result<Option<PathBuf>> {
+    let Some(target_path) = resolve_gdm_monitors_target_in(root) else {
+        return Ok(None);
+    };
+    match fs::remove_file(&target_path) {
+        Ok(()) => Ok(Some(target_path)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow::Error::from(e)
+            .context(format!("remove {}", target_path.display()))),
+    }
+}
+
+/// Copy `source_xml` (usually `~/.config/monitors.xml`) into GDM's per-seat config directory
+/// (`/var/lib/gdm/seat0/config/monitors.xml` on GNOME 49+/51, falling back to
+/// `/var/lib/gdm/.config/monitors.xml` on older GDM). Preserves directory ownership and runs
+/// `restorecon` when available so SELinux contexts stay valid. Must be run as root.
+pub fn sync_gdm_monitors_xml(source_xml: &Path) -> Result<String> {
+    if !is_root() {
+        bail!("root privileges required to update GDM monitors.xml");
+    }
+    let target = sync_gdm_monitors_xml_in(Path::new("/"), source_xml, true)?;
+    if Path::new("/usr/sbin/restorecon").exists() {
+        let _ = Command::new("/usr/sbin/restorecon")
+            .arg("-F")
+            .arg(&target)
+            .status();
+    }
+    Ok(format!(
+        "Synced GDM display layout to {}.",
+        target.display()
+    ))
+}
+
+/// Remove `monitors.xml` from GDM's config directory (leaving user sessions untouched).
+/// Must be run as root.
+pub fn remove_gdm_monitors_xml() -> Result<String> {
+    if !is_root() {
+        bail!("root privileges required to remove GDM monitors.xml");
+    }
+    match remove_gdm_monitors_xml_in(Path::new("/"))? {
+        Some(target) => Ok(format!("Removed {}.", target.display())),
+        None => Ok("No GDM monitors.xml file was installed.".to_string()),
+    }
+}
+
 /// Remove installed systemd units, fallback script, and udev seat rule, and reload systemd/udev.
 /// Must be run as root.
 pub fn uninstall_system_files() -> Result<String> {
@@ -1099,6 +1270,59 @@ mod tests {
         let missing_cfg = root.join("nope.toml");
         let err = install_system_files_in(&root, &empty_bin, Some(&missing_cfg)).unwrap_err();
         assert!(err.to_string().contains("source config file not found"), "got: {err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gdm_monitors_sync_prefers_seat0_validates_and_removes() {
+        let root = make_sandbox("gdm");
+
+        // Absent when neither GDM config dir exists.
+        assert!(!gdm_monitors_status_in(&root).available);
+        let src_xml = root.join("monitors.xml");
+        let valid_xml = "<monitors version=\"2\">\n  <configuration/>\n</monitors>\n";
+        fs::write(&src_xml, valid_xml).unwrap();
+        let err = sync_gdm_monitors_xml_in(&root, &src_xml, false).unwrap_err();
+        assert!(err.to_string().contains("no GDM config directory"), "got: {err}");
+
+        // Legacy dir is used if seat0/config is absent.
+        let legacy_dir = root_path(&root, GDM_LEGACY_CONFIG_DIR);
+        fs::create_dir_all(&legacy_dir).unwrap();
+        assert_eq!(
+            gdm_monitors_status_in(&root).target_path.unwrap(),
+            legacy_dir.join("monitors.xml")
+        );
+
+        // seat0/config takes priority over legacy .config.
+        let seat0_dir = root_path(&root, GDM_SEAT0_CONFIG_DIR);
+        fs::create_dir_all(&seat0_dir).unwrap();
+        let st_before = gdm_monitors_status_in(&root);
+        assert!(st_before.available);
+        assert!(!st_before.synced);
+        assert_eq!(st_before.target_path.unwrap(), seat0_dir.join("monitors.xml"));
+
+        // Rejects non-monitors.xml content.
+        let bad_xml = root.join("bad.xml");
+        fs::write(&bad_xml, "not xml").unwrap();
+        let err = sync_gdm_monitors_xml_in(&root, &bad_xml, false).unwrap_err();
+        assert!(err.to_string().contains("valid Mutter monitors.xml"), "got: {err}");
+
+        // Copies valid file with 0644 mode and leaves legacy dir untouched.
+        let installed = sync_gdm_monitors_xml_in(&root, &src_xml, false).unwrap();
+        assert_eq!(installed, seat0_dir.join("monitors.xml"));
+        assert_eq!(fs::read_to_string(&installed).unwrap(), valid_xml);
+        assert!(!legacy_dir.join("monitors.xml").exists());
+        assert_eq!(
+            fs::metadata(&installed).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert!(gdm_monitors_status_in(&root).synced);
+
+        // Remove clears installed file and returns Ok(None) on repeat.
+        assert_eq!(remove_gdm_monitors_xml_in(&root).unwrap(), Some(installed));
+        assert!(!gdm_monitors_status_in(&root).synced);
+        assert_eq!(remove_gdm_monitors_xml_in(&root).unwrap(), None);
 
         let _ = fs::remove_dir_all(&root);
     }

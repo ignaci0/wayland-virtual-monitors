@@ -58,6 +58,8 @@ enum SystemAction {
     Uninstall,
     TestStart,
     TestStop,
+    SyncGdmMonitors,
+    ClearGdmMonitors,
 }
 
 fn parse_split_ratio(s: &str) -> Result<f32, String> {
@@ -112,6 +114,9 @@ enum Commands {
         /// Also enable vmon-presenter.service on boot when installing
         #[arg(long)]
         enable: bool,
+        /// Source monitors.xml path for sync-gdm-monitors (defaults to ~/.config/monitors.xml)
+        #[arg(long)]
+        monitors_xml: Option<PathBuf>,
     },
     /// Gracefully stop vmon-presenter
     Shutdown,
@@ -211,7 +216,11 @@ fn main() -> Result<()> {
                 ServiceAction::DaemonReload => println!("{}", systemd::reload_daemon()?),
             }
         }
-        Commands::System { action, enable } => match action {
+        Commands::System {
+            action,
+            enable,
+            monitors_xml,
+        } => match action {
             SystemAction::Status => {
                 let st = systemd::InstallationStatus::probe();
                 println!("Systemd units:      {}", if st.units_installed { "installed" } else { "not installed" });
@@ -225,6 +234,18 @@ fn main() -> Result<()> {
                     if st.hermes_module_installed { "installed (DKMS)" } else { "not installed" },
                     if st.hermes_module_loaded { "yes" } else { "no" }
                 );
+                let gdm = systemd::gdm_monitors_status();
+                if gdm.available {
+                    let target = gdm
+                        .target_path
+                        .as_deref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    println!(
+                        "GDM monitors.xml:   {} ({target})",
+                        if gdm.synced { "synced" } else { "not synced" }
+                    );
+                }
             }
             SystemAction::Install => {
                 if systemd::is_root() {
@@ -270,6 +291,44 @@ fn main() -> Result<()> {
                     println!(
                         "{}",
                         systemd::spawn_self_privileged_detached(&["system", "test-stop"])?
+                    );
+                }
+            }
+            SystemAction::SyncGdmMonitors => {
+                let src_path = monitors_xml
+                    .or_else(systemd::user_monitors_xml_path)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "could not determine monitors.xml path; pass --monitors-xml <PATH>"
+                        )
+                    })?;
+                let canon = std::fs::canonicalize(&src_path).map_err(|e| {
+                    anyhow::anyhow!("failed to resolve {}: {e}", src_path.display())
+                })?;
+                if systemd::is_root() {
+                    println!("{}", systemd::sync_gdm_monitors_xml(&canon)?);
+                } else {
+                    let src_str = canon.to_str().ok_or_else(|| {
+                        anyhow::anyhow!("monitors.xml path is not valid UTF-8")
+                    })?;
+                    println!(
+                        "{}",
+                        systemd::run_self_privileged(&[
+                            "system",
+                            "sync-gdm-monitors",
+                            "--monitors-xml",
+                            src_str,
+                        ])?
+                    );
+                }
+            }
+            SystemAction::ClearGdmMonitors => {
+                if systemd::is_root() {
+                    println!("{}", systemd::remove_gdm_monitors_xml()?);
+                } else {
+                    println!(
+                        "{}",
+                        systemd::run_self_privileged(&["system", "clear-gdm-monitors"])?
                     );
                 }
             }

@@ -284,6 +284,15 @@ fn resolve_privileged_paths(cfg_path: &Path) -> Result<(String, String), String>
     Ok((dir_str, cfg_str))
 }
 
+fn resolve_privileged_file_path(path: &Path) -> Result<String, String> {
+    let canon = std::fs::canonicalize(path)
+        .map_err(|e| format!("failed to canonicalize {}: {e}", path.display()))?;
+    canon
+        .to_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| format!("path is not valid UTF-8: {}", path.display()))
+}
+
 fn confirm_discard_unsaved(
     parent: &ApplicationWindow,
     action_label: &str,
@@ -419,6 +428,37 @@ fn main() -> glib::ExitCode {
             }
         } else if cmd == "--privileged-test-stop" {
             match systemd::stop_ram_test() {
+                Ok(msg) => {
+                    println!("{msg}");
+                    return glib::ExitCode::SUCCESS;
+                }
+                Err(e) => {
+                    eprintln!("{e:#}");
+                    return glib::ExitCode::FAILURE;
+                }
+            }
+        } else if cmd == "--privileged-sync-gdm-monitors" {
+            let Some(src_arg) = args.get(2) else {
+                eprintln!("missing source monitors.xml path");
+                return glib::ExitCode::FAILURE;
+            };
+            let src_path = PathBuf::from(src_arg);
+            if !src_path.is_absolute() || !src_path.is_file() {
+                eprintln!("invalid monitors.xml path: {}", src_path.display());
+                return glib::ExitCode::FAILURE;
+            }
+            match systemd::sync_gdm_monitors_xml(&src_path) {
+                Ok(msg) => {
+                    println!("{msg}");
+                    return glib::ExitCode::SUCCESS;
+                }
+                Err(e) => {
+                    eprintln!("{e:#}");
+                    return glib::ExitCode::FAILURE;
+                }
+            }
+        } else if cmd == "--privileged-clear-gdm-monitors" {
+            match systemd::remove_gdm_monitors_xml() {
                 Ok(msg) => {
                     println!("{msg}");
                     return glib::ExitCode::SUCCESS;
@@ -1013,6 +1053,49 @@ fn build_ui(app: &Application) {
     install_footer.append(&install_result_lbl);
     page_system.append(&install_footer);
 
+    // Card 4: GDM-only Login Screen Layout (shown only when a GDM config directory exists)
+    let gdm_section_box = GtkBox::new(Orientation::Vertical, 8);
+    gdm_section_box.append(&make_section_heading("GDM Login Screen"));
+
+    let gdm_list = ListBox::new();
+    gdm_list.set_selection_mode(SelectionMode::None);
+    gdm_list.add_css_class("boxed-list");
+
+    let gdm_controls = GtkBox::new(Orientation::Horizontal, 8);
+    let btn_gdm_sync = Button::with_label("Sync from GNOME");
+    let btn_gdm_clear = Button::with_label("Remove");
+    gdm_controls.append(&btn_gdm_sync);
+    gdm_controls.append(&btn_gdm_clear);
+
+    let gdm_title_lbl = Label::new(Some("Sync Display Arrangement to GDM"));
+    gdm_title_lbl.set_halign(Align::Start);
+    gdm_title_lbl.add_css_class("row-title");
+    let gdm_sub_lbl = Label::new(Some("Checking GDM configuration…"));
+    gdm_sub_lbl.set_halign(Align::Start);
+    gdm_sub_lbl.set_wrap(true);
+    gdm_sub_lbl.add_css_class("dim-label");
+    gdm_sub_lbl.add_css_class("caption");
+
+    let gdm_row_box = GtkBox::new(Orientation::Horizontal, 12);
+    gdm_row_box.set_margin_top(10);
+    gdm_row_box.set_margin_bottom(10);
+    gdm_row_box.set_margin_start(14);
+    gdm_row_box.set_margin_end(14);
+    let gdm_text_col = GtkBox::new(Orientation::Vertical, 2);
+    gdm_text_col.set_hexpand(true);
+    gdm_text_col.append(&gdm_title_lbl);
+    gdm_text_col.append(&gdm_sub_lbl);
+    gdm_controls.set_valign(Align::Center);
+    gdm_row_box.append(&gdm_text_col);
+    gdm_row_box.append(&gdm_controls);
+    let gdm_row = ListBoxRow::new();
+    gdm_row.set_activatable(false);
+    gdm_row.set_selectable(false);
+    gdm_row.set_child(Some(&gdm_row_box));
+    gdm_list.append(&gdm_row);
+    gdm_section_box.append(&gdm_list);
+    page_system.append(&gdm_section_box);
+
     stack.add_named(&wrap_in_scroll_page(&page_system), Some("system"));
 
     shell.append(&stack);
@@ -1066,6 +1149,9 @@ fn build_ui(app: &Application) {
         let lbl_udev_status = lbl_udev_status.clone();
         let lbl_bins_status = lbl_bins_status.clone();
         let lbl_kmod_status = lbl_kmod_status.clone();
+        let gdm_section_box = gdm_section_box.clone();
+        let gdm_sub_lbl = gdm_sub_lbl.clone();
+        let btn_gdm_clear = btn_gdm_clear.clone();
         let layouts_sidebar_list = layouts_sidebar_list.clone();
         let canvas = canvas.clone();
 
@@ -1184,6 +1270,26 @@ fn build_ui(app: &Application) {
                     "Not installed"
                 },
             );
+
+            let gdm = systemd::gdm_monitors_status();
+            gdm_section_box.set_visible(gdm.available);
+            if gdm.available {
+                let target = gdm
+                    .target_path
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                btn_gdm_clear.set_sensitive(gdm.synced);
+                if gdm.synced {
+                    gdm_sub_lbl.set_text(&format!(
+                        "Synced ({target}). Affects GDM login screen only; other users and desktops are unaffected."
+                    ));
+                } else {
+                    gdm_sub_lbl.set_text(&format!(
+                        "Not synced. Copies ~/.config/monitors.xml to {target} so monitor order matches on first boot (GDM only)."
+                    ));
+                }
+            }
 
             // Rebuild layouts list in left sidebar (in custom layout_order, with drag-and-drop)
             rebuilding_sidebar.set(true);
@@ -2306,6 +2412,57 @@ fn build_ui(app: &Application) {
                     install_result_lbl.set_text(&msg);
                 }
                 Err(e) => install_result_lbl.set_text(&format!("Uninstall failed: {e}")),
+            }
+        });
+    }
+
+    // GDM-only monitors.xml sync / remove buttons
+    {
+        let sync_ui = Rc::clone(&sync_ui);
+        let gdm_sub_lbl = gdm_sub_lbl.clone();
+        btn_gdm_sync.connect_clicked(move |_| {
+            let Some(src_path) = systemd::user_monitors_xml_path() else {
+                gdm_sub_lbl.set_text("Could not determine ~/.config/monitors.xml path.");
+                return;
+            };
+            let src_str = match resolve_privileged_file_path(&src_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    gdm_sub_lbl.set_text(&format!(
+                        "Arrange your displays in GNOME Settings first ({e})."
+                    ));
+                    return;
+                }
+            };
+            let res = if systemd::is_root() {
+                systemd::sync_gdm_monitors_xml(Path::new(&src_str))
+            } else {
+                systemd::run_self_privileged(&["--privileged-sync-gdm-monitors", &src_str])
+            };
+            match res {
+                Ok(msg) => {
+                    sync_ui();
+                    gdm_sub_lbl.set_text(&msg);
+                }
+                Err(e) => gdm_sub_lbl.set_text(&format!("GDM sync failed: {e}")),
+            }
+        });
+    }
+    {
+        let sync_ui = Rc::clone(&sync_ui);
+        let gdm_sub_lbl = gdm_sub_lbl.clone();
+        btn_gdm_clear.connect_clicked(move |_| {
+            let res = if systemd::is_root() {
+                systemd::remove_gdm_monitors_xml()
+            } else {
+                systemd::run_self_privileged(&["--privileged-clear-gdm-monitors"])
+            };
+            match res {
+                Ok(msg) => {
+                    sync_ui();
+                    gdm_sub_lbl.set_text(&msg);
+                }
+                Err(e) => gdm_sub_lbl.set_text(&format!("Remove failed: {e}")),
             }
         });
     }
