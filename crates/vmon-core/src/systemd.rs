@@ -795,6 +795,84 @@ pub fn sync_gdm_monitors_xml(source_xml: &Path) -> Result<String> {
     ))
 }
 
+/// Atomically copy a validated TOML config file into `/etc/vmon/config.toml` (under `root`).
+fn sync_system_config_in(root: &Path, source_cfg: &Path) -> Result<PathBuf> {
+    let meta = fs::metadata(source_cfg).with_context(|| {
+        format!(
+            "failed to access source config file: {}",
+            source_cfg.display()
+        )
+    })?;
+    if !meta.is_file() {
+        bail!(
+            "source config path is not a regular file: {}",
+            source_cfg.display()
+        );
+    }
+    // Validate the config parses cleanly and passes all bounds/overlap checks before writing.
+    VmonConfig::from_file(source_cfg).with_context(|| {
+        format!("source config file {} is invalid", source_cfg.display())
+    })?;
+    let content = fs::read_to_string(source_cfg).with_context(|| {
+        format!("failed to read source config file: {}", source_cfg.display())
+    })?;
+
+    let target_path = root_path(root, SYSTEM_CONFIG_PATH);
+    let target_dir = target_path
+        .parent()
+        .context("system config path has no parent directory")?;
+    fs::create_dir_all(target_dir)
+        .with_context(|| format!("create {}", target_dir.display()))?;
+
+    let tmp_path = target_dir.join(format!(".config.toml.tmp.{}", std::process::id()));
+    let write_res = (|| -> Result<()> {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp_path)
+            .with_context(|| format!("create temp file {}", tmp_path.display()))?;
+        f.write_all(content.as_bytes())
+            .with_context(|| format!("write temp file {}", tmp_path.display()))?;
+        f.sync_all()
+            .with_context(|| format!("sync temp file {}", tmp_path.display()))?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644))
+            .with_context(|| format!("chmod temp file {}", tmp_path.display()))?;
+        fs::rename(&tmp_path, &target_path).with_context(|| {
+            format!(
+                "rename {} -> {}",
+                tmp_path.display(),
+                target_path.display()
+            )
+        })?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(target_path)
+}
+
+/// Validate `source_cfg` and atomically install it to `/etc/vmon/config.toml` so
+/// `vmon-presenter` (at boot and after reload) matches the user's configuration.
+/// Runs `restorecon` when available so SELinux contexts stay valid. Must be run as root.
+pub fn sync_system_config(source_cfg: &Path) -> Result<String> {
+    if !is_root() {
+        bail!("root privileges required to update {SYSTEM_CONFIG_PATH}");
+    }
+    let target = sync_system_config_in(Path::new("/"), source_cfg)?;
+    if Path::new("/usr/sbin/restorecon").exists() {
+        let _ = Command::new("/usr/sbin/restorecon")
+            .arg("-F")
+            .arg(&target)
+            .status();
+    }
+    Ok(format!(
+        "Synced {} to {}.",
+        source_cfg.display(),
+        target.display()
+    ))
+}
+
 /// Remove `monitors.xml` from GDM's config directory (leaving user sessions untouched).
 /// Must be run as root.
 pub fn remove_gdm_monitors_xml() -> Result<String> {
@@ -1323,6 +1401,27 @@ mod tests {
         assert_eq!(remove_gdm_monitors_xml_in(&root).unwrap(), Some(installed));
         assert!(!gdm_monitors_status_in(&root).synced);
         assert_eq!(remove_gdm_monitors_xml_in(&root).unwrap(), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_system_config_validates_and_writes_atomically() {
+        let root = make_sandbox("syscfg");
+        let bad_cfg = root.join("bad.toml");
+        fs::write(&bad_cfg, "not valid toml = [[[").unwrap();
+        assert!(sync_system_config_in(&root, &bad_cfg).is_err());
+        assert!(!root_path(&root, SYSTEM_CONFIG_PATH).exists());
+
+        let good_cfg = root.join("good.toml");
+        fs::write(&good_cfg, DEFAULT_CONFIG_SRC).unwrap();
+        let installed = sync_system_config_in(&root, &good_cfg).unwrap();
+        assert_eq!(installed, root_path(&root, SYSTEM_CONFIG_PATH));
+        assert_eq!(fs::read_to_string(&installed).unwrap(), DEFAULT_CONFIG_SRC);
+        assert_eq!(
+            fs::metadata(&installed).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

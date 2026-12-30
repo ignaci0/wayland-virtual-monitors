@@ -1,11 +1,12 @@
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use vmon_core::client::VmonClient;
-use vmon_core::config::{DEFAULT_SOCKET_PATH, MAX_VIRTUAL_OUTPUTS};
-use vmon_core::ipc::SplitDirection;
+use vmon_core::config::{VmonConfig, DEFAULT_SOCKET_PATH, MAX_VIRTUAL_OUTPUTS};
+use vmon_core::ipc::{LayoutSummary, SplitDirection};
 use vmon_core::layout::parse_monitor_spec;
 use vmon_core::systemd;
 
@@ -58,6 +59,7 @@ enum SystemAction {
     Uninstall,
     TestStart,
     TestStop,
+    SyncConfig,
     SyncGdmMonitors,
     ClearGdmMonitors,
 }
@@ -117,9 +119,36 @@ enum Commands {
         /// Source monitors.xml path for sync-gdm-monitors (defaults to ~/.config/monitors.xml)
         #[arg(long)]
         monitors_xml: Option<PathBuf>,
+        /// Source config.toml path for sync-config (defaults to ~/.config/vmon/config.toml)
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Internal flag used during self-invocation to avoid reloading twice
+        #[arg(long, hide = true)]
+        no_reload: bool,
     },
     /// Gracefully stop vmon-presenter
     Shutdown,
+}
+
+fn load_user_config_if_present() -> Option<(PathBuf, VmonConfig)> {
+    let path = VmonConfig::user_config_path()?;
+    if !path.exists() {
+        return None;
+    }
+    match VmonConfig::from_file(&path) {
+        Ok(cfg) => Some((path, cfg)),
+        Err(err) => {
+            eprintln!("Warning: ignoring invalid user config {}: {err}", path.display());
+            None
+        }
+    }
+}
+
+fn try_reload_daemon(client: &VmonClient) {
+    match client.reload_config() {
+        Ok(msg) => println!("{msg}"),
+        Err(err) => eprintln!("Note: could not reload running daemon: {err}"),
+    }
 }
 
 fn main() -> Result<()> {
@@ -163,17 +192,109 @@ fn main() -> Result<()> {
             }
         }
         Commands::List => {
-            let (active, layouts) = client.list_layouts()?;
+            let (active, daemon_layouts) = client.list_layouts()?;
+            let user_cfg = load_user_config_if_present();
+            let (phys_w, phys_h) = if user_cfg.is_some() {
+                client
+                    .status()
+                    .map(|s| (s.physical_width, s.physical_height))
+                    .unwrap_or((0, 0))
+            } else {
+                (0, 0)
+            };
+
+            let daemon_map: BTreeMap<&str, &LayoutSummary> = daemon_layouts
+                .iter()
+                .map(|l| (l.name.as_str(), l))
+                .collect();
+
             println!("Active layout: {active}\n");
-            for l in layouts {
+            let mut seen = HashSet::new();
+            let mut out_of_sync = false;
+
+            if let Some((_, ref ucfg)) = user_cfg {
+                for name in ucfg.ordered_layout_names() {
+                    if !seen.insert(name.clone()) {
+                        continue;
+                    }
+                    let uprof = ucfg.layouts[&name].resolved(phys_w, phys_h);
+                    let marker = if name == active { "*" } else { " " };
+                    let tag = match daemon_map.get(name.as_str()) {
+                        None => {
+                            out_of_sync = true;
+                            " [user-only]"
+                        }
+                        Some(d) if !d.monitors.is_empty() && d.monitors != uprof.monitors => {
+                            out_of_sync = true;
+                            " [differs from system]"
+                        }
+                        Some(_) => "",
+                    };
+                    println!(
+                        "{marker} {:<20} ({} monitors){tag}  {}",
+                        name,
+                        uprof.monitors.len(),
+                        uprof.description
+                    );
+                }
+            }
+
+            for l in &daemon_layouts {
+                if !seen.insert(l.name.clone()) {
+                    continue;
+                }
                 let marker = if l.active { "*" } else { " " };
+                let tag = if user_cfg.is_some() {
+                    out_of_sync = true;
+                    " [system-only]"
+                } else {
+                    ""
+                };
                 println!(
-                    "{marker} {:<20} ({} monitors)  {}",
+                    "{marker} {:<20} ({} monitors){tag}  {}",
                     l.name, l.monitor_count, l.description
                 );
             }
+
+            if out_of_sync {
+                if let Some((ref upath, _)) = user_cfg {
+                    println!(
+                        "\nNote: {} differs from {}. Run 'vmonctl system sync-config' to sync.",
+                        upath.display(),
+                        systemd::SYSTEM_CONFIG_PATH
+                    );
+                }
+            }
         }
         Commands::Layout { name } => {
+            let user_cfg = load_user_config_if_present();
+            let daemon_layouts = client.list_layouts().ok().map(|(_, ls)| ls);
+            if let Some((ref upath, ref ucfg)) = user_cfg {
+                if let Some(raw_prof) = ucfg.layouts.get(&name) {
+                    let st = client.status()?;
+                    let resolved = raw_prof.resolved(st.physical_width, st.physical_height);
+                    let daemon_match = daemon_layouts
+                        .as_ref()
+                        .and_then(|ls| ls.iter().find(|l| l.name == name));
+                    let matches_daemon = daemon_match
+                        .map(|d| !d.monitors.is_empty() && d.monitors == resolved.monitors)
+                        .unwrap_or(false);
+                    if matches_daemon {
+                        println!("{}", client.set_layout(&name)?);
+                    } else {
+                        println!(
+                            "{}",
+                            client.apply_named_custom(&name, resolved.monitors)?
+                        );
+                        println!(
+                            "Note: applied from {} (not synced to {}). Run 'vmonctl system sync-config' to persist.",
+                            upath.display(),
+                            systemd::SYSTEM_CONFIG_PATH
+                        );
+                    }
+                    return Ok(());
+                }
+            }
             println!("{}", client.set_layout(name)?);
         }
         Commands::Split {
@@ -199,6 +320,22 @@ fn main() -> Result<()> {
         }
         Commands::Reload => {
             println!("{}", client.reload_config()?);
+            if !systemd::is_root() {
+                if let Some(upath) = VmonConfig::user_config_path() {
+                    if upath.exists()
+                        && !VmonConfig::user_and_system_layouts_match(
+                            &upath,
+                            std::path::Path::new(systemd::SYSTEM_CONFIG_PATH),
+                        )
+                    {
+                        println!(
+                            "Note: {} differs from {}. Run 'vmonctl system sync-config' to sync.",
+                            upath.display(),
+                            systemd::SYSTEM_CONFIG_PATH
+                        );
+                    }
+                }
+            }
         }
         Commands::Service { action, unit } => {
             let detected = systemd::query_presenter_service()?;
@@ -230,6 +367,8 @@ fn main() -> Result<()> {
             action,
             enable,
             monitors_xml,
+            config,
+            no_reload,
         } => match action {
             SystemAction::Status => {
                 let st = systemd::InstallationStatus::probe();
@@ -239,6 +378,22 @@ fn main() -> Result<()> {
                 println!("Udev rule (RAM):    {}", if st.udev_ram_only { "active" } else { "inactive" });
                 println!("Binaries (/usr/local/bin): {}", if st.binaries_installed { "installed" } else { "not installed" });
                 println!("Config (/etc/vmon): {}", if st.system_config_installed { "installed" } else { "not installed" });
+                if let Some(upath) = VmonConfig::user_config_path() {
+                    if upath.exists() {
+                        let synced = VmonConfig::user_and_system_layouts_match(
+                            &upath,
+                            std::path::Path::new(systemd::SYSTEM_CONFIG_PATH),
+                        );
+                        println!(
+                            "User config sync:   {}",
+                            if synced {
+                                "synced"
+                            } else {
+                                "out of sync (run 'vmonctl system sync-config')"
+                            }
+                        );
+                    }
+                }
                 println!(
                     "Hermes-KMS module:  {} (loaded: {})",
                     if st.hermes_module_installed { "installed (DKMS)" } else { "not installed" },
@@ -302,6 +457,41 @@ fn main() -> Result<()> {
                         "{}",
                         systemd::spawn_self_privileged_detached(&["system", "test-stop"])?
                     );
+                }
+            }
+            SystemAction::SyncConfig => {
+                let src_path = config
+                    .or_else(VmonConfig::user_config_path)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "could not determine user config path; pass --config <PATH>"
+                        )
+                    })?;
+                let canon = std::fs::canonicalize(&src_path).map_err(|e| {
+                    anyhow::anyhow!("failed to resolve {}: {e}", src_path.display())
+                })?;
+                if systemd::is_root() {
+                    println!("{}", systemd::sync_system_config(&canon)?);
+                    if !no_reload {
+                        try_reload_daemon(&client);
+                    }
+                } else {
+                    let src_str = canon.to_str().ok_or_else(|| {
+                        anyhow::anyhow!("config path is not valid UTF-8")
+                    })?;
+                    println!(
+                        "{}",
+                        systemd::run_self_privileged(&[
+                            "system",
+                            "sync-config",
+                            "--config",
+                            src_str,
+                            "--no-reload",
+                        ])?
+                    );
+                    if !no_reload {
+                        try_reload_daemon(&client);
+                    }
                 }
             }
             SystemAction::SyncGdmMonitors => {

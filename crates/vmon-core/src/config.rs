@@ -108,7 +108,7 @@ fn default_output_prefix() -> String {
     "VMON-".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutProfile {
     #[serde(default)]
     pub description: String,
@@ -292,6 +292,29 @@ impl VmonConfig {
             }
         }
         out
+    }
+
+    /// Return `true` when `default_layout`, `layout_order`, and all layout definitions match `other`.
+    pub fn layouts_match(&self, other: &Self) -> bool {
+        self.default_layout == other.default_layout
+            && self.ordered_layout_names() == other.ordered_layout_names()
+            && self.layouts == other.layouts
+    }
+
+    /// Return `true` when the user config at `user_path` matches the system config at `sys_path`
+    /// in `default_layout`, layout order, and layout definitions.
+    /// Returns `true` if `user_path` does not exist (nothing to sync).
+    pub fn user_and_system_layouts_match(user_path: &Path, sys_path: &Path) -> bool {
+        if !user_path.exists() {
+            return true;
+        }
+        let Ok(user_cfg) = Self::from_file(user_path) else {
+            return false;
+        };
+        let Ok(sys_cfg) = Self::from_file(sys_path) else {
+            return false;
+        };
+        user_cfg.layouts_match(&sys_cfg)
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {

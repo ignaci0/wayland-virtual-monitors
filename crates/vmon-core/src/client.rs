@@ -116,7 +116,24 @@ impl VmonClient {
     }
 
     pub fn apply_custom(&self, monitors: Vec<VirtualMonitorRect>) -> Result<String> {
-        self.expect_ok(&IpcRequest::ApplyCustom { monitors })
+        self.expect_ok(&IpcRequest::ApplyCustom {
+            monitors,
+            name: None,
+        })
+    }
+
+    pub fn apply_named_custom(
+        &self,
+        name: impl Into<String>,
+        monitors: Vec<VirtualMonitorRect>,
+    ) -> Result<String> {
+        let trimmed = name.into().trim().to_string();
+        let name = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+        self.expect_ok(&IpcRequest::ApplyCustom { monitors, name })
     }
 
     pub fn split_monitor(

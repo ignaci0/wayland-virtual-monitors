@@ -40,6 +40,8 @@ struct AppState {
     daemon_status: Option<DaemonStatus>,
     preset_profiles: BTreeMap<String, LayoutProfile>,
     saved_profiles: BTreeMap<String, LayoutProfile>,
+    daemon_layouts: BTreeMap<String, LayoutProfile>,
+    system_config_synced: bool,
     layout_order: Vec<String>,
     draft_monitors: Vec<VirtualMonitorRect>,
     selected_idx: Option<usize>,
@@ -62,6 +64,8 @@ impl AppState {
             daemon_status: None,
             preset_profiles: BTreeMap::new(),
             saved_profiles: BTreeMap::new(),
+            daemon_layouts: BTreeMap::new(),
+            system_config_synced: true,
             layout_order: Vec::new(),
             draft_monitors: Vec::new(),
             selected_idx: None,
@@ -131,6 +135,7 @@ impl AppState {
             }
         }
 
+        self.daemon_layouts.clear();
         match self.client.list_layouts() {
             Ok((active, layouts)) => {
                 self.active_layout = active;
@@ -139,13 +144,12 @@ impl AppState {
                         self.layout_order.push(l.name.clone());
                     }
                     if !l.monitors.is_empty() {
-                        self.preset_profiles.insert(
-                            l.name,
-                            LayoutProfile {
-                                description: l.description,
-                                monitors: l.monitors,
-                            },
-                        );
+                        let prof = LayoutProfile {
+                            description: l.description,
+                            monitors: l.monitors,
+                        };
+                        self.daemon_layouts.insert(l.name.clone(), prof.clone());
+                        self.preset_profiles.insert(l.name, prof);
                     }
                 }
             }
@@ -155,6 +159,18 @@ impl AppState {
                 }
             }
         }
+        self.system_config_synced = if systemd::is_root() {
+            true
+        } else {
+            VmonConfig::user_config_path()
+                .map(|p| {
+                    VmonConfig::user_and_system_layouts_match(
+                        &p,
+                        Path::new(systemd::SYSTEM_CONFIG_PATH),
+                    )
+                })
+                .unwrap_or(true)
+        };
         if let Some(ref ds) = self.daemon_status {
             if ds.max_outputs > 0 {
                 self.max_outputs = ds.max_outputs.clamp(1, MAX_VIRTUAL_OUTPUTS) as usize;
@@ -235,8 +251,16 @@ impl AppState {
         cfg.layout_order = self.layout_order.clone();
         cfg.save_to_file(&write_path)
             .map_err(|e| format!("failed to save layout order: {e}"))?;
-        self.config_path = write_path;
-        if self.daemon_status.is_some() {
+        self.config_path = write_path.clone();
+        self.system_config_synced = if systemd::is_root() {
+            true
+        } else {
+            VmonConfig::user_and_system_layouts_match(
+                &write_path,
+                Path::new(systemd::SYSTEM_CONFIG_PATH),
+            )
+        };
+        if self.daemon_status.is_some() && systemd::is_root() {
             self.client
                 .reload_config()
                 .map_err(|e| format!("saved layout order, but reload failed: {e}"))?;
@@ -434,6 +458,26 @@ fn main() -> glib::ExitCode {
             }
         } else if cmd == "--privileged-test-stop" {
             match systemd::stop_ram_test() {
+                Ok(msg) => {
+                    println!("{msg}");
+                    return glib::ExitCode::SUCCESS;
+                }
+                Err(e) => {
+                    eprintln!("{e:#}");
+                    return glib::ExitCode::FAILURE;
+                }
+            }
+        } else if cmd == "--privileged-sync-config" {
+            let Some(src_arg) = args.get(2) else {
+                eprintln!("missing source config.toml path");
+                return glib::ExitCode::FAILURE;
+            };
+            let src_path = PathBuf::from(src_arg);
+            if !src_path.is_absolute() || !src_path.is_file() {
+                eprintln!("invalid config.toml path: {}", src_path.display());
+                return glib::ExitCode::FAILURE;
+            }
+            match systemd::sync_system_config(&src_path) {
                 Ok(msg) => {
                     println!("{msg}");
                     return glib::ExitCode::SUCCESS;
@@ -710,16 +754,21 @@ fn build_ui(app: &Application) {
     btn_apply_live.set_tooltip_text(Some("Activate this layout live on your monitors"));
     let btn_save_layout = Button::with_label("Save");
     btn_save_layout.set_tooltip_text(Some("Save layout profile (Ctrl+S)"));
+    let btn_sync_system = Button::with_label("Sync to System");
+    btn_sync_system.set_tooltip_text(Some(
+        "Copy ~/.config/vmon/config.toml to /etc/vmon/config.toml (requires authentication) and reload vmon-presenter so vmonctl and boot match",
+    ));
     let btn_delete_layout = Button::with_label("Delete");
     btn_delete_layout.add_css_class("destructive-action");
     let btn_reset_layout = make_reset_button("Rollback entire layout to last saved state");
     layout_ctrl_box.append(&entry_layout_name);
     layout_ctrl_box.append(&btn_apply_live);
     layout_ctrl_box.append(&btn_save_layout);
+    layout_ctrl_box.append(&btn_sync_system);
     layout_ctrl_box.append(&btn_delete_layout);
     layout_meta_list.append(&make_pref_row_with_reset(
         "Layout Profile",
-        Some("Activate live, save to ~/.config/vmon/config.toml, or delete"),
+        Some("Activate live, save per-user, sync to /etc/vmon/config.toml, or delete"),
         &layout_ctrl_box,
         &btn_reset_layout,
     ));
@@ -1010,6 +1059,14 @@ fn build_ui(app: &Application) {
     let lbl_udev_status = Label::new(Some("…"));
     let lbl_bins_status = Label::new(Some("…"));
     let lbl_kmod_status = Label::new(Some("…"));
+    let cfg_sync_controls = GtkBox::new(Orientation::Horizontal, 8);
+    let lbl_cfg_sync_status = Label::new(Some("…"));
+    let btn_sys_sync_cfg = Button::with_label("Sync Config");
+    btn_sys_sync_cfg.set_tooltip_text(Some(
+        "Copy ~/.config/vmon/config.toml to /etc/vmon/config.toml and reload vmon-presenter",
+    ));
+    cfg_sync_controls.append(&lbl_cfg_sync_status);
+    cfg_sync_controls.append(&btn_sys_sync_cfg);
 
     install_list.append(&make_pref_row(
         "Systemd Units & Emergency Fallback",
@@ -1025,6 +1082,11 @@ fn build_ui(app: &Application) {
         "System Binaries & Config",
         Some("Installs vmon-presenter, vmonctl, and vmon-gui into /usr/local/bin and your layout config into /etc/vmon/config.toml."),
         &lbl_bins_status,
+    ));
+    install_list.append(&make_pref_row(
+        "User / System Layout Sync",
+        Some("Keeps /etc/vmon/config.toml (used by vmon-presenter at boot) in sync with ~/.config/vmon/config.toml."),
+        &cfg_sync_controls,
     ));
     install_list.append(&make_pref_row(
         "Hermes-KMS Kernel Module",
@@ -1180,6 +1242,9 @@ fn build_ui(app: &Application) {
         let lbl_udev_status = lbl_udev_status.clone();
         let lbl_bins_status = lbl_bins_status.clone();
         let lbl_kmod_status = lbl_kmod_status.clone();
+        let lbl_cfg_sync_status = lbl_cfg_sync_status.clone();
+        let btn_sync_system = btn_sync_system.clone();
+        let btn_sys_sync_cfg = btn_sys_sync_cfg.clone();
         let gdm_section_box = gdm_section_box.clone();
         let gdm_sub_lbl = gdm_sub_lbl.clone();
         let btn_gdm_clear = btn_gdm_clear.clone();
@@ -1189,7 +1254,7 @@ fn build_ui(app: &Application) {
         Rc::new(move || {
             // Snapshot state and release the RefCell borrow before running D-Bus probes
             // or mutating GTK widgets (prevents re-entrant RefCell borrow panics).
-            let (subtitle_text, layout_rows, editing_layout, phys_w, phys_h, selected_mon, draft_count, max_outputs) = {
+            let (subtitle_text, layout_rows, editing_layout, phys_w, phys_h, selected_mon, draft_count, max_outputs, system_config_synced, daemon_online) = {
                 let st = state.borrow();
                 let subtitle_text = if let Some(ref err) = st.last_error {
                     err.clone()
@@ -1205,12 +1270,30 @@ fn build_ui(app: &Application) {
                 } else {
                     "Daemon offline (draft mode)".to_string()
                 };
-                let layout_rows: Vec<(String, usize, bool)> = st
+                let daemon_online = st.daemon_status.is_some();
+                let layout_rows: Vec<(String, usize, bool, Option<&'static str>)> = st
                     .layout_order
                     .iter()
                     .filter_map(|name| {
                         let prof = st.preset_profiles.get(name)?;
-                        Some((name.clone(), prof.monitors.len(), *name == st.active_layout))
+                        let sync_tag = if !daemon_online || systemd::is_root() {
+                            None
+                        } else {
+                            let in_user = st.saved_profiles.get(name);
+                            let in_daemon = st.daemon_layouts.get(name);
+                            match (in_user, in_daemon) {
+                                (Some(_), None) => Some("User"),
+                                (Some(u), Some(d)) if u.monitors != d.monitors => Some("Unsynced"),
+                                (None, Some(_)) => Some("System"),
+                                _ => None,
+                            }
+                        };
+                        Some((
+                            name.clone(),
+                            prof.monitors.len(),
+                            *name == st.active_layout,
+                            sync_tag,
+                        ))
                     })
                     .collect();
                 let selected_mon = st
@@ -1225,6 +1308,8 @@ fn build_ui(app: &Application) {
                     selected_mon,
                     st.draft_monitors.len(),
                     st.max_outputs,
+                    st.system_config_synced,
+                    daemon_online,
                 )
             };
 
@@ -1292,6 +1377,28 @@ fn build_ui(app: &Application) {
                     "Not installed"
                 },
             );
+            let user_cfg_exists = VmonConfig::user_config_path()
+                .map(|p| p.exists())
+                .unwrap_or(false);
+            let show_sync_btn = !systemd::is_root() && user_cfg_exists;
+            btn_sync_system.set_visible(show_sync_btn);
+            btn_sync_system.set_sensitive(show_sync_btn && !system_config_synced);
+            if show_sync_btn && !system_config_synced {
+                btn_sync_system.add_css_class("suggested-action");
+            } else {
+                btn_sync_system.remove_css_class("suggested-action");
+            }
+            lbl_cfg_sync_status.set_text(if systemd::is_root() || !user_cfg_exists {
+                "Using system config"
+            } else if system_config_synced {
+                "Synced"
+            } else {
+                "Out of sync"
+            });
+            btn_sys_sync_cfg.set_visible(show_sync_btn);
+            btn_sys_sync_cfg.set_sensitive(show_sync_btn && !system_config_synced);
+            let _ = daemon_online;
+
             lbl_kmod_status.set_text(
                 if inst.hermes_module_installed && inst.hermes_module_loaded {
                     "Installed (DKMS) & Loaded"
@@ -1330,7 +1437,7 @@ fn build_ui(app: &Application) {
                 layouts_sidebar_list.remove(&child);
             }
             let mut selected_row: Option<ListBoxRow> = None;
-            for (name, mon_count, is_active) in &layout_rows {
+            for (name, mon_count, is_active, sync_tag) in &layout_rows {
                 let row_box = GtkBox::new(Orientation::Horizontal, 8);
                 row_box.set_margin_top(8);
                 row_box.set_margin_bottom(8);
@@ -1354,6 +1461,26 @@ fn build_ui(app: &Application) {
                 text_col.append(&name_lbl);
                 text_col.append(&count_lbl);
                 row_box.append(&text_col);
+
+                if let Some(tag) = sync_tag {
+                    let badge = Label::new(Some(tag));
+                    badge.add_css_class(if *tag == "System" {
+                        "system-pill"
+                    } else {
+                        "unsynced-pill"
+                    });
+                    badge.set_valign(Align::Center);
+                    let tip = match *tag {
+                        "User" => "Only in ~/.config/vmon/config.toml (click Sync to System to update /etc/vmon/config.toml)",
+                        "Unsynced" => "Differs from /etc/vmon/config.toml (click Sync to System to update)",
+                        "System" => "Only in /etc/vmon/config.toml",
+                        _ => "",
+                    };
+                    if !tip.is_empty() {
+                        badge.set_tooltip_text(Some(tip));
+                    }
+                    row_box.append(&badge);
+                }
 
                 if *is_active {
                     let badge = Label::new(Some("Active"));
@@ -1425,6 +1552,8 @@ fn build_ui(app: &Application) {
                 daemon_status: None,
                 preset_profiles: BTreeMap::new(),
                 saved_profiles: BTreeMap::new(),
+                daemon_layouts: BTreeMap::new(),
+                system_config_synced: true,
                 layout_order: Vec::new(),
                 draft_monitors: selected_mon.into_iter().collect(),
                 selected_idx: Some(0),
@@ -2113,8 +2242,20 @@ fn build_ui(app: &Application) {
                     cfg.layout_order = order.clone();
                     match cfg.save_to_file(&write_path) {
                         Ok(()) => {
-                            let client = state.borrow().client.clone();
-                            let _ = client.reload_config();
+                            let is_sys_write = write_path == Path::new(systemd::SYSTEM_CONFIG_PATH);
+                            let reload_err = if is_sys_write {
+                                state.borrow().client.reload_config().err()
+                            } else {
+                                None
+                            };
+                            let synced = if systemd::is_root() || is_sys_write {
+                                true
+                            } else {
+                                VmonConfig::user_and_system_layouts_match(
+                                    &write_path,
+                                    Path::new(systemd::SYSTEM_CONFIG_PATH),
+                                )
+                            };
                             {
                                 let mut st = state.borrow_mut();
                                 st.config_path = write_path.clone();
@@ -2127,15 +2268,27 @@ fn build_ui(app: &Application) {
                                 st.saved_profiles.insert(new_name.clone(), saved_prof);
                                 st.layout_order = order;
                                 st.sync_layout_order();
+                                st.system_config_synced = synced;
                                 st.editing_layout = new_name.clone();
                                 st.draft_monitors = monitors;
                                 st.dirty = false;
                             }
                             sync_ui();
-                            subtitle_lbl.set_text(&format!(
-                                "Saved '{new_name}' to {}",
-                                write_path.display()
-                            ));
+                            if let Some(err) = reload_err {
+                                subtitle_lbl.set_text(&format!(
+                                    "Saved '{new_name}', but daemon reload failed: {err}"
+                                ));
+                            } else if !synced {
+                                subtitle_lbl.set_text(&format!(
+                                    "Saved '{new_name}' to user config — click Sync to System to update {}",
+                                    systemd::SYSTEM_CONFIG_PATH
+                                ));
+                            } else {
+                                subtitle_lbl.set_text(&format!(
+                                    "Saved '{new_name}' to {}",
+                                    write_path.display()
+                                ));
+                            }
                         }
                         Err(e) => subtitle_lbl.set_text(&format!("Save failed: {e}")),
                     }
@@ -2199,10 +2352,23 @@ fn build_ui(app: &Application) {
                     subtitle_lbl.set_text(&format!("Delete failed: {e}"));
                     return;
                 }
-                let client = state.borrow().client.clone();
-                let _ = client.reload_config();
+                if write_path == Path::new(systemd::SYSTEM_CONFIG_PATH) {
+                    if let Err(err) = state.borrow().client.reload_config() {
+                        subtitle_lbl.set_text(&format!(
+                            "Deleted '{target_name}', but daemon reload failed: {err}"
+                        ));
+                    }
+                }
             }
 
+            let synced = if systemd::is_root() {
+                true
+            } else {
+                VmonConfig::user_and_system_layouts_match(
+                    &write_path,
+                    Path::new(systemd::SYSTEM_CONFIG_PATH),
+                )
+            };
             {
                 let mut st = state.borrow_mut();
                 st.config_path = write_path;
@@ -2210,6 +2376,7 @@ fn build_ui(app: &Application) {
                 st.saved_profiles.remove(&target_name);
                 st.layout_order.retain(|n| n != &target_name);
                 st.sync_layout_order();
+                st.system_config_synced = synced;
                 if let Some(next_name) = st.layout_order.first().cloned() {
                     if let Some(prof) = st.preset_profiles.get(&next_name).cloned() {
                         st.editing_layout = next_name;
@@ -2224,8 +2391,74 @@ fn build_ui(app: &Application) {
                 st.dirty = false;
             }
             sync_ui();
-            subtitle_lbl.set_text(&format!("Deleted layout '{target_name}'."));
+            if !synced {
+                subtitle_lbl.set_text(&format!(
+                    "Deleted '{target_name}' from user config — click Sync to System to update {}",
+                    systemd::SYSTEM_CONFIG_PATH
+                ));
+            } else {
+                subtitle_lbl.set_text(&format!("Deleted layout '{target_name}'."));
+            }
         });
+    }
+
+    // Sync user config (~/.config/vmon/config.toml) -> /etc/vmon/config.toml and reload daemon
+    let do_sync_system_config: Rc<dyn Fn()> = {
+        let state = Rc::clone(&state);
+        let sync_ui = Rc::clone(&sync_ui);
+        let subtitle_lbl = subtitle_lbl.clone();
+        let install_result_lbl = install_result_lbl.clone();
+        Rc::new(move || {
+            let src_path = VmonConfig::user_config_path()
+                .unwrap_or_else(|| state.borrow().config_path.clone());
+            let src_str = match resolve_privileged_file_path(&src_path) {
+                Ok(s) => s,
+                Err(e) => {
+                    let msg = format!("Config sync failed: {e}");
+                    subtitle_lbl.set_text(&msg);
+                    install_result_lbl.set_text(&msg);
+                    return;
+                }
+            };
+            let res = if systemd::is_root() {
+                systemd::sync_system_config(Path::new(&src_str))
+            } else {
+                systemd::run_self_privileged(&["--privileged-sync-config", &src_str])
+            };
+            match res {
+                Ok(sync_msg) => {
+                    let client = state.borrow().client.clone();
+                    let reload_note = match client.reload_config() {
+                        Ok(r) => format!(" {r}"),
+                        Err(e) => {
+                            if state.borrow().daemon_status.is_some() {
+                                format!(" Reload failed: {e}")
+                            } else {
+                                String::new()
+                            }
+                        }
+                    };
+                    state.borrow_mut().refresh_from_daemon();
+                    sync_ui();
+                    let full_msg = format!("{sync_msg}{reload_note}");
+                    subtitle_lbl.set_text(&full_msg);
+                    install_result_lbl.set_text(&full_msg);
+                }
+                Err(e) => {
+                    let msg = format!("Config sync failed: {e}");
+                    subtitle_lbl.set_text(&msg);
+                    install_result_lbl.set_text(&msg);
+                }
+            }
+        })
+    };
+    {
+        let cb = Rc::clone(&do_sync_system_config);
+        btn_sync_system.connect_clicked(move |_| cb());
+    }
+    {
+        let cb = Rc::clone(&do_sync_system_config);
+        btn_sys_sync_cfg.connect_clicked(move |_| cb());
     }
 
     // Apply live button (HeaderBar primary button): activates the currently edited layout
@@ -2234,14 +2467,19 @@ fn build_ui(app: &Application) {
         let sync_ui = Rc::clone(&sync_ui);
         let subtitle_lbl = subtitle_lbl.clone();
         btn_apply_live.connect_clicked(move |_| {
-            let (client, layout_name, monitors, is_dirty, is_saved, max_outputs) = {
+            let (client, layout_name, monitors, is_dirty, matches_daemon, max_outputs) = {
                 let st = state.borrow();
+                let matches_daemon = st
+                    .daemon_layouts
+                    .get(&st.editing_layout)
+                    .map(|d| d.monitors == st.draft_monitors)
+                    .unwrap_or(false);
                 (
                     st.client.clone(),
                     st.editing_layout.clone(),
                     st.draft_monitors.clone(),
                     st.dirty,
-                    st.saved_profiles.contains_key(&st.editing_layout),
+                    matches_daemon,
                     st.max_outputs.clamp(1, MAX_VIRTUAL_OUTPUTS as usize),
                 )
             };
@@ -2256,12 +2494,11 @@ fn build_ui(app: &Application) {
                 subtitle_lbl.set_text(&err);
                 return;
             }
-            let res = if is_dirty || !is_saved {
-                client.apply_custom(monitors.clone())
+            let used_user_fallback = is_dirty || !matches_daemon;
+            let res = if !used_user_fallback {
+                client.set_layout(&layout_name)
             } else {
-                client
-                    .set_layout(&layout_name)
-                    .or_else(|_| client.apply_custom(monitors.clone()))
+                client.apply_named_custom(&layout_name, monitors.clone())
             };
             match res {
                 Ok(_) => {
@@ -2271,6 +2508,12 @@ fn build_ui(app: &Application) {
                         st.refresh_from_daemon();
                     }
                     sync_ui();
+                    if used_user_fallback && !systemd::is_root() {
+                        subtitle_lbl.set_text(&format!(
+                            "Applied '{layout_name}' (not synced to {} — click Sync to System to persist)",
+                            systemd::SYSTEM_CONFIG_PATH
+                        ));
+                    }
                 }
                 Err(e) => subtitle_lbl.set_text(&format!("Apply failed: {e}")),
             }
@@ -2690,6 +2933,22 @@ fn install_css() {
             border-radius: 99px;
             background-color: alpha(#3584e4, 0.22);
             color: #62a0ea;
+        }
+        .unsynced-pill {
+            font-size: 8.5pt;
+            font-weight: 700;
+            padding: 2px 7px;
+            border-radius: 99px;
+            background-color: alpha(#e5a50a, 0.22);
+            color: #f6d32d;
+        }
+        .system-pill {
+            font-size: 8.5pt;
+            font-weight: 700;
+            padding: 2px 7px;
+            border-radius: 99px;
+            background-color: alpha(currentColor, 0.12);
+            color: alpha(currentColor, 0.72);
         }
         button.pill-btn {
             padding: 3px 9px;

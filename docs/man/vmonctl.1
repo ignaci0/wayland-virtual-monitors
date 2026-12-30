@@ -1,4 +1,4 @@
-.TH VMONCTL 1 "December 2026" "vmon 0.2.1" "User Commands"
+.TH VMONCTL 1 "December 2026" "vmon 0.3.0" "User Commands"
 .SH NAME
 vmonctl \- control CLI for Wayland Virtual Monitors
 .SH SYNOPSIS
@@ -34,13 +34,21 @@ Print usage information and exit.
 Display the active physical DRM card, connector, resolution, refresh rate, virtual Hermes-KMS card, active layout name, total presented frames, and per-output geometry/frame/cursor state.
 .TP
 .B list
-List all configured layouts in their configured order, marking the active layout with
+List all configured layouts from both your per-user config
+.RI ( ~/.config/vmon/config.toml )
+and the running daemon
+.RI ( /etc/vmon/config.toml ),
+marking the active layout with
 .BR * .
+Layouts that are only in one file or differ between them are tagged accordingly.
 .TP
 .BI layout " NAME"
 Hot-switch to a named layout profile (for example
 .I fullscreen
 or a user-defined preset) without restarting your desktop environment or window manager.
+If the layout exists only in your per-user config or differs from
+.IR /etc/vmon/config.toml ,
+it is resolved against the active physical display dimensions and applied live under its profile name.
 .TP
 .BI split " TARGET DIRECTION " "\fR[\fP\-r|\-\-ratio \fIRATIO\fP\fR]\fP"
 Dynamically split an active virtual monitor on the fly.
@@ -112,6 +120,17 @@ at boot.
 .TP
 .B uninstall
 Disable and remove systemd units, fallback script, and udev seat rules while preserving configuration files.
+.TP
+.B sync-config
+Validate and atomically copy your per-user config
+.RI ( ~/.config/vmon/config.toml ,
+or the path given by
+.BR \-\-config )
+to
+.I /etc/vmon/config.toml
+and reload the running
+.BR vmon-presenter (8)
+daemon so CLI, GUI, and boot defaults stay in sync.
 .TP
 .B test-start
 Start non-persistent RAM-only test mode (writes the udev rule only to

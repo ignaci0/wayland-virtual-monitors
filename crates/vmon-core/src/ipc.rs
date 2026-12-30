@@ -26,6 +26,8 @@ pub enum IpcRequest {
     },
     ApplyCustom {
         monitors: Vec<VirtualMonitorRect>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
     },
     SplitMonitor {
         target: String,
@@ -137,5 +139,27 @@ mod tests {
         let mut rcursor = Cursor::new(rbuf);
         let rdecoded: IpcResponse = read_message(&mut rcursor).unwrap();
         assert_eq!(resp, rdecoded);
+
+        // ApplyCustom with optional name round-trips and stays backward compatible.
+        let named = IpcRequest::ApplyCustom {
+            monitors: vec![VirtualMonitorRect {
+                name: "main".to_string(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                refresh_hz: 0,
+            }],
+            name: Some("90s".to_string()),
+        };
+        let mut nbuf = Vec::new();
+        write_message(&mut nbuf, &named).unwrap();
+        let mut ncursor = Cursor::new(nbuf);
+        let ndecoded: IpcRequest = read_message(&mut ncursor).unwrap();
+        assert_eq!(named, ndecoded);
+
+        let legacy_json = br#"{"cmd":"apply-custom","monitors":[{"name":"main","x":0,"y":0,"width":1920,"height":1080}]}"#;
+        let legacy: IpcRequest = serde_json::from_slice(legacy_json).unwrap();
+        assert!(matches!(legacy, IpcRequest::ApplyCustom { name: None, .. }));
     }
 }

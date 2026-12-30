@@ -1,5 +1,5 @@
 Name:           wayland-virtual-monitors
-Version:        0.2.1
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        DE/WM-agnostic Wayland virtual monitor splitting (Software PBP)
 
@@ -118,6 +118,19 @@ install -Dm644 packaging/99-vmon-seat.rules %{buildroot}%{_datadir}/%{name}/99-v
 %{_mandir}/man1/vmon-gui.1*
 
 %changelog
+* Wed Dec 30 2026 Ignacio <ignacio@localhost> - 0.3.0-1
+- Sync per-user and system configs cleanly: vmonctl list/layout/reload/system
+  status now recognize ~/.config/vmon/config.toml profiles, apply user-only or
+  modified profiles live under their real name, and provide
+  `vmonctl system sync-config` (plus Sync to System / Sync Config UI in vmon-gui)
+  to atomically update /etc/vmon/config.toml and reload vmon-presenter.
+- Support optional profile name labels on IpcRequest::ApplyCustom so
+  vmonctl status reports the real layout name instead of "custom".
+- Add optional GDM monitors.xml sync to vmon-core, vmonctl, and vmon-gui.
+- Enforce Hermes-KMS MAX_VIRTUAL_OUTPUTS (8) across core, daemon, CLI, and GUI,
+  and document single-GPU multi-monitor limitations.
+- Fix P0/P1 review findings across crates, packaging, and scripts.
+
 * Tue Dec 29 2026 Ignacio <ignacio@localhost> - 0.2.1-1
 - Add custom 21:9 ultrawide split-monitor SVG app icon installed into
   hicolor/scalable/apps/.

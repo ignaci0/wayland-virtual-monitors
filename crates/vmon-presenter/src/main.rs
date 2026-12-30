@@ -15,7 +15,9 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 use tracing::{error, info, warn};
 
-use vmon_core::config::{LayoutProfile, VirtualMonitorRect, VmonConfig, MAX_VIRTUAL_OUTPUTS};
+use vmon_core::config::{
+    is_clean_single_line, LayoutProfile, VirtualMonitorRect, VmonConfig, MAX_VIRTUAL_OUTPUTS,
+};
 use vmon_core::ipc::{
     read_message, write_message, IpcRequest, IpcResponse, LayoutSummary, OutputStatus,
 };
@@ -466,9 +468,18 @@ fn handle_ipc_request(
                 }
             }
         }
-        IpcRequest::ApplyCustom { monitors } => {
+        IpcRequest::ApplyCustom { monitors, name } => {
+            let requested_label = name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| is_clean_single_line(s));
+            let active_label = requested_label.unwrap_or("custom").to_string();
             let profile = LayoutProfile {
-                description: "ad-hoc custom layout".to_string(),
+                description: if requested_label.is_some() {
+                    format!("user profile '{active_label}'")
+                } else {
+                    "ad-hoc custom layout".to_string()
+                },
                 monitors,
             };
             let max_outputs = effective_max_outputs(&state) as usize;
@@ -481,7 +492,7 @@ fn handle_ipc_request(
                 };
             }
             if let Err(err) = state.config.validate_layout(
-                "custom",
+                &active_label,
                 &profile,
                 state.phys_info.width,
                 state.phys_info.height,
@@ -493,13 +504,19 @@ fn handle_ipc_request(
             let refresh = state.phys_info.refresh_hz;
             match state.hermes.apply_layout(&profile, refresh) {
                 Ok(()) => {
-                    state.active_layout = "custom".to_string();
-                    IpcResponse::Ok {
-                        message: format!(
+                    state.active_layout = active_label.clone();
+                    let msg = if requested_label.is_some() {
+                        format!(
+                            "applied layout '{active_label}' with {} virtual monitors",
+                            profile.monitors.len()
+                        )
+                    } else {
+                        format!(
                             "applied custom layout with {} virtual monitors",
                             profile.monitors.len()
-                        ),
-                    }
+                        )
+                    };
+                    IpcResponse::Ok { message: msg }
                 }
                 Err(err) => {
                     warn!("failed to apply custom layout: {err:#}");
