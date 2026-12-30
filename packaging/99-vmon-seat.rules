@@ -1,15 +1,12 @@
-# Opt-in udev rule for Wayland Virtual Monitors (vmon).
+# Opt-in udev rule template for Wayland Virtual Monitors (vmon).
 #
-# Excludes the physical ultrawide's primary KMS node (/dev/dri/card1, AMD RX 9070)
-# from seat0 so vmon-presenter can hold DRM master exclusively without conflicting
-# with GDM / GNOME / KDE / Sway / Hyprland.
+# Excludes the physical display's primary KMS node from seat0 so vmon-presenter can
+# hold DRM master exclusively without conflicting with GDM / GNOME / KDE / Sway / Hyprland.
 #
-# IMPORTANT:
-# - /dev/dri/renderD128 (RX 9070 render node) is NOT touched, so Vulkan/OpenGL/compute
-#   offload continues to work normally.
-# - /dev/dri/card2 & /dev/dri/renderD129 (AMD Cezanne iGPU) remain on seat0 for desktop
-#   hardware acceleration, alongside the Hermes-KMS virtual display card.
+# NOTE: `KERNEL=="card1"` below is a placeholder replaced automatically with the detected
+# physical DRM card by `vmonctl`/`vmon-gui` install & test-start, `make install-services`,
+# and `scripts/test-live-ram.sh`.
 #
-# Only install this to /etc/udev/rules.d/99-vmon-seat.rules AFTER testing with
-# scripts/test-tty.sh and confirming your desktop renders cleanly on the virtual outputs!
+# Render nodes (/dev/dri/renderD*) are NOT touched, so Vulkan/OpenGL/compute offload
+# continues to work normally alongside the Hermes-KMS virtual display card.
 SUBSYSTEM=="drm", KERNEL=="card1", ENV{DEVTYPE}=="drm_minor", TAG-="seat", TAG-="master-of-seat", ENV{ID_SEAT}="vmon-physical"

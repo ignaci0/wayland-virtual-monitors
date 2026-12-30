@@ -9,7 +9,10 @@ use std::thread::{self, JoinHandle};
 use anyhow::{bail, Context, Result};
 use tracing::{debug, info, warn};
 
-use vmon_core::config::{LayoutProfile, VirtualDriverConfig, VirtualMonitorRect};
+use vmon_core::config::{
+    is_clean_single_line, is_valid_configfs_group, LayoutProfile, VirtualDriverConfig,
+    VirtualMonitorRect,
+};
 use vmon_core::hermes_uapi::*;
 
 const CONFIGFS_ROOT: &str = "/sys/kernel/config/hermes-kms";
@@ -94,10 +97,17 @@ impl VirtualOutputSlot {
     }
 }
 
+struct ConfigfsCleanup {
+    path: PathBuf,
+    created_by_us: bool,
+    enabled_by_us: bool,
+}
+
 pub struct HermesBackend {
     pub card_node: String,
     pub render_node: String,
-    configfs_path: Option<PathBuf>,
+    pub caps: DrmHermesKmsCaps,
+    configfs_cleanup: Option<ConfigfsCleanup>,
     driver_cfg: VirtualDriverConfig,
     pub slots: Vec<VirtualOutputSlot>,
     dirty_signal: Arc<(Mutex<bool>, Condvar)>,
@@ -108,44 +118,176 @@ impl HermesBackend {
         driver_cfg: &VirtualDriverConfig,
         dirty_signal: Arc<(Mutex<bool>, Condvar)>,
     ) -> Result<Self> {
-        let (card_node, render_node, configfs_path) = ensure_hermes_device(driver_cfg)?;
+        let (card_node, render_node, configfs_cleanup) = ensure_hermes_device(driver_cfg)?;
         info!(
             card = %card_node,
             render_node = %render_node,
             "connected to Hermes-KMS virtual display device"
         );
-        verify_hermes_render_node(&render_node, driver_cfg.max_outputs)?;
+        let caps = match verify_hermes_render_node(&render_node, driver_cfg.max_outputs) {
+            Ok(caps) => caps,
+            Err(err) => {
+                if let Some(cleanup) = configfs_cleanup {
+                    if cleanup.enabled_by_us {
+                        let _ = fs::write(cleanup.path.join("enabled"), "0\n");
+                    }
+                    if cleanup.created_by_us {
+                        let _ = fs::remove_dir(&cleanup.path);
+                    }
+                }
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             card_node,
             render_node,
-            configfs_path,
+            caps,
+            configfs_cleanup,
             driver_cfg: driver_cfg.clone(),
             slots: Vec::new(),
             dirty_signal,
         })
     }
 
+    fn validate_monitor_caps(&self, mon: &VirtualMonitorRect, refresh: u32) -> Result<()> {
+        if self.caps.min_width > 0 && mon.width < self.caps.min_width {
+            bail!(
+                "monitor '{}' width {} is below Hermes-KMS min_width {}",
+                mon.name,
+                mon.width,
+                self.caps.min_width
+            );
+        }
+        if self.caps.max_width > 0 && mon.width > self.caps.max_width {
+            bail!(
+                "monitor '{}' width {} exceeds Hermes-KMS max_width {}",
+                mon.name,
+                mon.width,
+                self.caps.max_width
+            );
+        }
+        if self.caps.min_height > 0 && mon.height < self.caps.min_height {
+            bail!(
+                "monitor '{}' height {} is below Hermes-KMS min_height {}",
+                mon.name,
+                mon.height,
+                self.caps.min_height
+            );
+        }
+        if self.caps.max_height > 0 && mon.height > self.caps.max_height {
+            bail!(
+                "monitor '{}' height {} exceeds Hermes-KMS max_height {}",
+                mon.name,
+                mon.height,
+                self.caps.max_height
+            );
+        }
+        if self.caps.max_refresh_hz > 0 && refresh > self.caps.max_refresh_hz {
+            bail!(
+                "monitor '{}' refresh_hz {} exceeds Hermes-KMS max_refresh_hz {}",
+                mon.name,
+                refresh,
+                self.caps.max_refresh_hz
+            );
+        }
+        Ok(())
+    }
+
     /// Apply a layout in-place so the compositor NEVER sees 0 connected monitors during
     /// a layout switch, and an error on a new output never tears down existing live outputs.
     pub fn apply_layout(&mut self, layout: &LayoutProfile, physical_refresh_hz: u32) -> Result<()> {
         let new_len = layout.monitors.len();
+        if new_len > self.caps.output_count as usize {
+            bail!(
+                "layout requests {new_len} outputs, exceeding Hermes-KMS output_count ({})",
+                self.caps.output_count
+            );
+        }
+
+        let mut set_flags = 0u32;
+        if !self.driver_cfg.hdr_enable {
+            set_flags |= HERMES_KMS_SET_OUTPUT_SDR_ONLY;
+        }
+
+        // 0. Pre-validate every monitor against device capabilities before mutating any slot.
+        let planned_refreshes: Vec<u32> = layout
+            .monitors
+            .iter()
+            .map(|mon| {
+                if mon.refresh_hz > 0 {
+                    mon.refresh_hz
+                } else {
+                    physical_refresh_hz.max(60)
+                }
+            })
+            .collect();
+        for (mon, &refresh) in layout.monitors.iter().zip(planned_refreshes.iter()) {
+            self.validate_monitor_caps(mon, refresh)?;
+        }
+
+        let initial_len = self.slots.len();
+        let mut updated_prev: Vec<(usize, VirtualMonitorRect)> = Vec::new();
 
         // 1. Update existing outputs in-place or create new ones for indices >= current len.
-        for (idx, mon) in layout.monitors.iter().enumerate() {
-            let output_index = idx as u32;
-            let refresh = if mon.refresh_hz > 0 {
-                mon.refresh_hz
-            } else {
-                physical_refresh_hz.max(60)
-            };
-            let mut set_flags = 0u32;
-            if !self.driver_cfg.hdr_enable {
-                set_flags |= HERMES_KMS_SET_OUTPUT_SDR_ONLY;
-            }
+        let apply_res: Result<()> = (|| {
+            for (idx, (mon, &refresh)) in layout
+                .monitors
+                .iter()
+                .zip(planned_refreshes.iter())
+                .enumerate()
+            {
+                let output_index = idx as u32;
 
-            if let Some(existing) = self.slots.get_mut(idx) {
-                // Resize/update existing virtual output in-place without disconnecting it.
+                if let Some(existing) = self.slots.get_mut(idx) {
+                    // Resize/update existing virtual output in-place without disconnecting it.
+                    let prev_rect = existing.rect.clone();
+                    let mut set_out = DrmHermesKmsSetOutput {
+                        enabled: 1,
+                        width: mon.width,
+                        height: mon.height,
+                        refresh_hz: refresh,
+                        flags: set_flags,
+                        ..Default::default()
+                    };
+                    ioctl_checked(
+                        existing._owner_fd.as_raw_fd(),
+                        DRM_IOCTL_HERMES_KMS_SET_OUTPUT,
+                        &mut set_out,
+                        "SET_OUTPUT (in-place)",
+                    )?;
+                    updated_prev.push((idx, prev_rect));
+                    existing.rect = mon.clone();
+                    info!(
+                        output_index,
+                        name = %mon.name,
+                        width = mon.width,
+                        height = mon.height,
+                        refresh_hz = refresh,
+                        x = mon.x,
+                        y = mon.y,
+                        "updated virtual output in-place"
+                    );
+                    continue;
+                }
+
+                // Create and enable a new virtual output slot.
+                let owner_fd = OpenOptions::new()
+                    .read(true)
+                    .open(&self.render_node)
+                    .with_context(|| format!("open Hermes render node {}", self.render_node))?;
+
+                let mut sel = DrmHermesKmsSelectOutput {
+                    output_index,
+                    ..Default::default()
+                };
+                ioctl_checked(
+                    owner_fd.as_raw_fd(),
+                    DRM_IOCTL_HERMES_KMS_SELECT_OUTPUT,
+                    &mut sel,
+                    "SELECT_OUTPUT",
+                )?;
+
                 let mut set_out = DrmHermesKmsSetOutput {
                     enabled: 1,
                     width: mon.width,
@@ -155,12 +297,42 @@ impl HermesBackend {
                     ..Default::default()
                 };
                 ioctl_checked(
-                    existing._owner_fd.as_raw_fd(),
+                    owner_fd.as_raw_fd(),
                     DRM_IOCTL_HERMES_KMS_SET_OUTPUT,
                     &mut set_out,
-                    "SET_OUTPUT (in-place)",
+                    "SET_OUTPUT",
                 )?;
-                existing.rect = mon.clone();
+
+                let mut token_req = DrmHermesKmsSessionAccess {
+                    operation: HERMES_KMS_SESSION_ACCESS_GET_TOKEN,
+                    ..Default::default()
+                };
+                ioctl_checked(
+                    owner_fd.as_raw_fd(),
+                    DRM_IOCTL_HERMES_KMS_SESSION_ACCESS,
+                    &mut token_req,
+                    "SESSION_ACCESS(GET_TOKEN)",
+                )?;
+
+                let capture_fd = OpenOptions::new()
+                    .read(true)
+                    .open(&self.render_node)
+                    .with_context(|| format!("open capture fd on {}", self.render_node))?;
+
+                let mut bind_req = DrmHermesKmsSessionAccess {
+                    token: token_req.token,
+                    session_id: token_req.session_id,
+                    operation: HERMES_KMS_SESSION_ACCESS_BIND,
+                    output_index,
+                    ..Default::default()
+                };
+                ioctl_checked(
+                    capture_fd.as_raw_fd(),
+                    DRM_IOCTL_HERMES_KMS_SESSION_ACCESS,
+                    &mut bind_req,
+                    "SESSION_ACCESS(BIND)",
+                )?;
+
                 info!(
                     output_index,
                     name = %mon.name,
@@ -169,110 +341,71 @@ impl HermesBackend {
                     refresh_hz = refresh,
                     x = mon.x,
                     y = mon.y,
-                    "updated virtual output in-place"
+                    "enabled virtual output"
                 );
-                continue;
+
+                let state = Arc::new(Mutex::new(OutputSlotState::default()));
+                let frame_count = Arc::new(AtomicU64::new(0));
+                let cursor_visible = Arc::new(AtomicBool::new(false));
+                let stop_flag = Arc::new(AtomicBool::new(false));
+
+                let worker = spawn_capture_worker(
+                    output_index,
+                    mon.name.clone(),
+                    capture_fd,
+                    Arc::clone(&state),
+                    Arc::clone(&frame_count),
+                    Arc::clone(&cursor_visible),
+                    Arc::clone(&stop_flag),
+                    Arc::clone(&self.dirty_signal),
+                );
+
+                self.slots.push(VirtualOutputSlot {
+                    index: output_index,
+                    rect: mon.clone(),
+                    state,
+                    frame_count,
+                    cursor_visible,
+                    stop_flag,
+                    worker: Some(worker),
+                    _owner_fd: owner_fd,
+                });
             }
+            Ok(())
+        })();
 
-            // Create and enable a new virtual output slot.
-            let owner_fd = OpenOptions::new()
-                .read(true)
-                .open(&self.render_node)
-                .with_context(|| format!("open Hermes render node {}", self.render_node))?;
-
-            let mut sel = DrmHermesKmsSelectOutput {
-                output_index,
-                ..Default::default()
-            };
-            ioctl_checked(
-                owner_fd.as_raw_fd(),
-                DRM_IOCTL_HERMES_KMS_SELECT_OUTPUT,
-                &mut sel,
-                "SELECT_OUTPUT",
-            )?;
-
-            let mut set_out = DrmHermesKmsSetOutput {
-                enabled: 1,
-                width: mon.width,
-                height: mon.height,
-                refresh_hz: refresh,
-                flags: set_flags,
-                ..Default::default()
-            };
-            ioctl_checked(
-                owner_fd.as_raw_fd(),
-                DRM_IOCTL_HERMES_KMS_SET_OUTPUT,
-                &mut set_out,
-                "SET_OUTPUT",
-            )?;
-
-            let mut token_req = DrmHermesKmsSessionAccess {
-                operation: HERMES_KMS_SESSION_ACCESS_GET_TOKEN,
-                ..Default::default()
-            };
-            ioctl_checked(
-                owner_fd.as_raw_fd(),
-                DRM_IOCTL_HERMES_KMS_SESSION_ACCESS,
-                &mut token_req,
-                "SESSION_ACCESS(GET_TOKEN)",
-            )?;
-
-            let capture_fd = OpenOptions::new()
-                .read(true)
-                .open(&self.render_node)
-                .with_context(|| format!("open capture fd on {}", self.render_node))?;
-
-            let mut bind_req = DrmHermesKmsSessionAccess {
-                token: token_req.token,
-                session_id: token_req.session_id,
-                operation: HERMES_KMS_SESSION_ACCESS_BIND,
-                output_index,
-                ..Default::default()
-            };
-            ioctl_checked(
-                capture_fd.as_raw_fd(),
-                DRM_IOCTL_HERMES_KMS_SESSION_ACCESS,
-                &mut bind_req,
-                "SESSION_ACCESS(BIND)",
-            )?;
-
-            info!(
-                output_index,
-                name = %mon.name,
-                width = mon.width,
-                height = mon.height,
-                refresh_hz = refresh,
-                x = mon.x,
-                y = mon.y,
-                "enabled virtual output"
-            );
-
-            let state = Arc::new(Mutex::new(OutputSlotState::default()));
-            let frame_count = Arc::new(AtomicU64::new(0));
-            let cursor_visible = Arc::new(AtomicBool::new(false));
-            let stop_flag = Arc::new(AtomicBool::new(false));
-
-            let worker = spawn_capture_worker(
-                output_index,
-                mon.name.clone(),
-                capture_fd,
-                Arc::clone(&state),
-                Arc::clone(&frame_count),
-                Arc::clone(&cursor_visible),
-                Arc::clone(&stop_flag),
-                Arc::clone(&self.dirty_signal),
-            );
-
-            self.slots.push(VirtualOutputSlot {
-                index: output_index,
-                rect: mon.clone(),
-                state,
-                frame_count,
-                cursor_visible,
-                stop_flag,
-                worker: Some(worker),
-                _owner_fd: owner_fd,
-            });
+        if let Err(err) = apply_res {
+            // Roll back only newly added slots and restore previously modified existing slots.
+            while self.slots.len() > initial_len {
+                if let Some(added) = self.slots.pop() {
+                    added.stop();
+                }
+            }
+            for (idx, prev_rect) in updated_prev.into_iter().rev() {
+                if let Some(existing) = self.slots.get_mut(idx) {
+                    let prev_refresh = if prev_rect.refresh_hz > 0 {
+                        prev_rect.refresh_hz
+                    } else {
+                        physical_refresh_hz.max(60)
+                    };
+                    let mut restore = DrmHermesKmsSetOutput {
+                        enabled: 1,
+                        width: prev_rect.width,
+                        height: prev_rect.height,
+                        refresh_hz: prev_refresh,
+                        flags: set_flags,
+                        ..Default::default()
+                    };
+                    let _ = ioctl_checked(
+                        existing._owner_fd.as_raw_fd(),
+                        DRM_IOCTL_HERMES_KMS_SET_OUTPUT,
+                        &mut restore,
+                        "SET_OUTPUT (rollback)",
+                    );
+                    existing.rect = prev_rect;
+                }
+            }
+            return Err(err);
         }
 
         // 2. Only after all desired outputs are active, disable and remove any excess outputs.
@@ -292,9 +425,13 @@ impl Drop for HermesBackend {
         for slot in self.slots.drain(..) {
             slot.stop();
         }
-        if let Some(ref path) = self.configfs_path {
-            let _ = fs::write(path.join("enabled"), "0\n");
-            let _ = fs::remove_dir(path);
+        if let Some(ref cleanup) = self.configfs_cleanup {
+            if cleanup.enabled_by_us {
+                let _ = fs::write(cleanup.path.join("enabled"), "0\n");
+            }
+            if cleanup.created_by_us {
+                let _ = fs::remove_dir(&cleanup.path);
+            }
         }
     }
 }
@@ -344,6 +481,8 @@ fn spawn_capture_worker(
 
                 let mut updated = false;
 
+                let mut failed_acquire = false;
+
                 if (wait.flags & HERMES_KMS_WAIT_UPDATE_FRAME_READY) != 0 {
                     if let Some(frame) = acquire_frame(fd) {
                         last_frame_seq = frame.sequence;
@@ -374,6 +513,11 @@ fn spawn_capture_worker(
                             guard.latest_frame = Some(Arc::new(frame));
                         }
                         updated = true;
+                    } else {
+                        if wait.frame_sequence > last_frame_seq {
+                            last_frame_seq = wait.frame_sequence;
+                        }
+                        failed_acquire = true;
                     }
                 }
 
@@ -401,11 +545,18 @@ fn spawn_capture_worker(
                             guard.latest_cursor = Some(Arc::new(cursor));
                         }
                         updated = true;
+                    } else {
+                        if wait.cursor_sequence > last_cursor_seq {
+                            last_cursor_seq = wait.cursor_sequence;
+                        }
+                        failed_acquire = true;
                     }
                 }
 
                 if updated {
                     notify_dirty(&dirty_signal);
+                } else if failed_acquire {
+                    thread::sleep(std::time::Duration::from_millis(2));
                 }
             }
         })
@@ -531,7 +682,20 @@ fn notify_dirty(signal: &Arc<(Mutex<bool>, Condvar)>) {
     }
 }
 
-fn ensure_hermes_device(cfg: &VirtualDriverConfig) -> Result<(String, String, Option<PathBuf>)> {
+fn ensure_hermes_device(cfg: &VirtualDriverConfig) -> Result<(String, String, Option<ConfigfsCleanup>)> {
+    if !is_valid_configfs_group(&cfg.configfs_group) {
+        bail!(
+            "invalid configfs_group '{}': must be a single normal path component",
+            cfg.configfs_group
+        );
+    }
+    if !is_clean_single_line(&cfg.monitor_name) {
+        bail!("invalid monitor_name: must be non-empty, <= 64 bytes, and single-line");
+    }
+    if !is_clean_single_line(&cfg.output_prefix) {
+        bail!("invalid output_prefix: must be non-empty, <= 64 bytes, and single-line");
+    }
+
     let configfs_root = Path::new(CONFIGFS_ROOT);
     if configfs_root.exists() {
         let group_dir = configfs_root.join(&cfg.configfs_group);
@@ -596,7 +760,11 @@ fn ensure_hermes_device(cfg: &VirtualDriverConfig) -> Result<(String, String, Op
         return Ok((
             format!("/dev/dri/{card}"),
             format!("/dev/dri/{render}"),
-            if created_by_us { Some(group_dir) } else { None },
+            Some(ConfigfsCleanup {
+                path: group_dir,
+                created_by_us,
+                enabled_by_us: true,
+            }),
         ));
     }
 
@@ -642,7 +810,7 @@ pub fn is_hermes_drm_node(path: &str) -> bool {
     cstr.to_str().ok() == Some("hermes-kms")
 }
 
-fn verify_hermes_render_node(render_node: &str, needed_outputs: u32) -> Result<()> {
+fn verify_hermes_render_node(render_node: &str, needed_outputs: u32) -> Result<DrmHermesKmsCaps> {
     if !is_hermes_drm_node(render_node) {
         bail!("{render_node} is not a hermes-kms DRM node");
     }
@@ -696,10 +864,12 @@ fn verify_hermes_render_node(render_node: &str, needed_outputs: u32) -> Result<(
         uapi = ver.uapi_version,
         driver_version = format!("{}.{}.{}", ver.driver_major, ver.driver_minor, ver.driver_patch),
         outputs = caps.output_count,
+        min_size = format!("{}x{}", caps.min_width, caps.min_height),
+        max_size = format!("{}x{}", caps.max_width, caps.max_height),
         max_refresh_hz = caps.max_refresh_hz,
         "verified Hermes-KMS capabilities"
     );
-    Ok(())
+    Ok(caps)
 }
 
 fn ioctl_checked<T>(fd: i32, req: libc::c_ulong, arg: &mut T, name: &str) -> Result<()> {

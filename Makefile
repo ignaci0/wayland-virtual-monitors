@@ -15,7 +15,7 @@ DIST_DIR         = dist
 RPM_TOPDIR       = $(CURDIR)/$(DIST_DIR)/rpmbuild
 TARBALL          = $(DIST_DIR)/$(NAME)-$(VERSION).tar.gz
 
-.PHONY: all build test install install-services install-dkms uninstall-services uninstall dist rpm clean
+.PHONY: all build test install install-services install-dkms uninstall-dkms uninstall-services uninstall dist rpm clean
 
 all: build
 
@@ -35,6 +35,7 @@ install:
 	$(INSTALL) -Dm755 target/release/vmonctl "$(DESTDIR)$(PREFIX)/bin/vmonctl"
 	$(INSTALL) -Dm755 target/release/vmon-gui "$(DESTDIR)$(PREFIX)/bin/vmon-gui"
 	$(INSTALL) -Dm644 packaging/vmon-gui.desktop "$(DESTDIR)$(PREFIX)/share/applications/io.github.wayland_virtual_monitors.VmonGui.desktop"
+	sed -i 's|/usr/local/bin/vmon-gui|$(PREFIX)/bin/vmon-gui|g' "$(DESTDIR)$(PREFIX)/share/applications/io.github.wayland_virtual_monitors.VmonGui.desktop"
 	$(INSTALL) -Dm644 packaging/io.github.wayland_virtual_monitors.VmonGui.svg "$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/io.github.wayland_virtual_monitors.VmonGui.svg"
 	rm -f "$(DESTDIR)$(PREFIX)/share/applications/vmon-gui.desktop"
 	@if [ -z "$(DESTDIR)" ]; then \
@@ -65,9 +66,27 @@ install:
 install-services:
 	$(INSTALL) -Dm755 packaging/vmon-fallback.sh "$(DESTDIR)$(PREFIX)/libexec/vmon-fallback.sh"
 	$(INSTALL) -Dm644 packaging/vmon-presenter.service "$(DESTDIR)$(SYSTEMD_UNITDIR)/vmon-presenter.service"
+	sed -i 's|/usr/local/bin/vmon-presenter|$(PREFIX)/bin/vmon-presenter|g' "$(DESTDIR)$(SYSTEMD_UNITDIR)/vmon-presenter.service"
 	$(INSTALL) -Dm644 packaging/vmon-fallback.service "$(DESTDIR)$(SYSTEMD_UNITDIR)/vmon-fallback.service"
+	sed -i 's|/usr/local/libexec/vmon-fallback.sh|$(PREFIX)/libexec/vmon-fallback.sh|g' "$(DESTDIR)$(SYSTEMD_UNITDIR)/vmon-fallback.service"
 	$(INSTALL) -Dm644 packaging/99-vmon-seat.rules "$(DESTDIR)$(UDEV_RULESDIR)/99-vmon-seat.rules"
 	@if [ -z "$(DESTDIR)" ]; then \
+		DETECTED_CARD=""; \
+		for d in /sys/class/drm/card[0-9]*; do \
+			case "$$(basename "$$d")" in *-*) continue;; esac; \
+			if readlink -f "$$d/device/driver" 2>/dev/null | grep -q hermes; then continue; fi; \
+			for st in "$$d"/card*-*/status; do \
+				if [ -f "$$st" ] && [ "$$(cat "$$st")" = "connected" ]; then \
+					DETECTED_CARD="$$(basename "$$d")"; break 2; \
+				fi; \
+			done; \
+		done; \
+		if [ -n "$$DETECTED_CARD" ]; then \
+			echo "Configuring udev seat rule for detected physical card: $$DETECTED_CARD"; \
+			sed -i "s|KERNEL==\"card[0-9]*\"|KERNEL==\"$$DETECTED_CARD\"|g" "$(UDEV_RULESDIR)/99-vmon-seat.rules"; \
+		else \
+			echo "WARNING: could not auto-detect physical card; check $(UDEV_RULESDIR)/99-vmon-seat.rules" >&2; \
+		fi; \
 		systemctl daemon-reload || true; \
 		udevadm control --reload-rules || true; \
 		echo ""; \
@@ -80,8 +99,17 @@ install-dkms:
 		echo "Hermes-KMS not found at $(HERMES_DIR). Clone https://github.com/Open-Pantheon/Hermes-KMS first." >&2; \
 		exit 1; \
 	fi
-	dkms add "./$(HERMES_DIR)" || true
+	@if ! out=$$(dkms add "./$(HERMES_DIR)" 2>&1); then \
+		echo "$$out" | grep -qi "already" || { echo "$$out" >&2; exit 1; }; \
+	fi
 	dkms autoinstall
+
+uninstall-dkms:
+	@if command -v dkms >/dev/null 2>&1; then \
+		dkms status hermes-kms 2>/dev/null | awk -F'[,:/ ]+' '{print $$1"/"$$2}' | sort -u | while read -r modver; do \
+			[ -n "$$modver" ] && dkms remove "$$modver" --all || true; \
+		done; \
+	fi
 
 uninstall-services:
 	@if [ -z "$(DESTDIR)" ]; then \
@@ -111,6 +139,7 @@ uninstall: uninstall-services
 	rm -f "$(DESTDIR)$(MANDIR)/man5/vmon.conf.5"
 	rm -f "$(DESTDIR)$(MANDIR)/man8/vmon-presenter.8"
 	@if [ -z "$(DESTDIR)" ]; then \
+		$(MAKE) uninstall-dkms; \
 		echo "Uninstalled Wayland Virtual Monitors (preserved $(SYSCONFDIR)/vmon/config.toml and user XDG configs)."; \
 	fi
 

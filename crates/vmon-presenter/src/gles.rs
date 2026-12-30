@@ -3,10 +3,11 @@
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::os::fd::AsRawFd;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use libloading::Library;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::hermes::{CapturedCursor, CapturedFrame};
 
@@ -117,6 +118,7 @@ type FnGlAttachShader = unsafe extern "C" fn(GLuint, GLuint);
 type FnGlLinkProgram = unsafe extern "C" fn(GLuint);
 type FnGlGetProgramiv = unsafe extern "C" fn(GLuint, GLenum, *mut GLint);
 type FnGlDeleteShader = unsafe extern "C" fn(GLuint);
+type FnGlDeleteProgram = unsafe extern "C" fn(GLuint);
 type FnGlUseProgram = unsafe extern "C" fn(GLuint);
 type FnGlGetAttribLocation = unsafe extern "C" fn(GLuint, *const c_char) -> GLint;
 type FnGlGetUniformLocation = unsafe extern "C" fn(GLuint, *const c_char) -> GLint;
@@ -152,6 +154,7 @@ pub struct GlesCompositor {
     phys_w: u32,
     phys_h: u32,
 
+    egl_make_current: FnEglMakeCurrent,
     egl_swap_buffers: FnEglSwapBuffers,
     egl_create_image_khr: FnEglCreateImageKhr,
     egl_destroy_image_khr: FnEglDestroyImageKhr,
@@ -159,6 +162,7 @@ pub struct GlesCompositor {
     egl_destroy_context: FnEglDestroyContext,
     egl_terminate: FnEglTerminate,
 
+    gl_delete_program: FnGlDeleteProgram,
     gl_use_program: FnGlUseProgram,
     gl_uniform1i: FnGlUniform1i,
     gl_viewport: FnGlViewport,
@@ -230,10 +234,62 @@ impl GlesCompositor {
             bail!("eglGetPlatformDisplayEXT(EGL_PLATFORM_GBM_KHR) returned EGL_NO_DISPLAY");
         }
 
+        struct EglInitGuard {
+            display: EGLDisplay,
+            context: EGLContext,
+            surface: EGLSurface,
+            initialized: bool,
+            make_current: FnEglMakeCurrent,
+            destroy_surface: FnEglDestroySurface,
+            destroy_context: FnEglDestroyContext,
+            terminate: FnEglTerminate,
+            active: bool,
+        }
+
+        impl Drop for EglInitGuard {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                unsafe {
+                    if self.initialized {
+                        (self.make_current)(
+                            self.display,
+                            EGL_NO_SURFACE,
+                            EGL_NO_SURFACE,
+                            EGL_NO_CONTEXT,
+                        );
+                    }
+                    if self.surface != EGL_NO_SURFACE {
+                        (self.destroy_surface)(self.display, self.surface);
+                    }
+                    if self.context != EGL_NO_CONTEXT {
+                        (self.destroy_context)(self.display, self.context);
+                    }
+                    if self.initialized {
+                        (self.terminate)(self.display);
+                    }
+                }
+            }
+        }
+
+        let mut init_guard = EglInitGuard {
+            display,
+            context: EGL_NO_CONTEXT,
+            surface: EGL_NO_SURFACE,
+            initialized: false,
+            make_current: egl_make_current,
+            destroy_surface: egl_destroy_surface,
+            destroy_context: egl_destroy_context,
+            terminate: egl_terminate,
+            active: true,
+        };
+
         let (mut major, mut minor) = (0, 0);
         if egl_initialize(display, &mut major, &mut minor) != EGL_TRUE {
             bail!("eglInitialize failed");
         }
+        init_guard.initialized = true;
         debug!(major, minor, "EGL initialized on GBM device");
 
         if egl_bind_api(EGL_OPENGL_ES_API) != EGL_TRUE {
@@ -280,19 +336,24 @@ impl GlesCompositor {
         }
 
         // Mesa GBM requires EGL_NATIVE_VISUAL_ID to match the GBM surface format (XR24 or XR30).
-        let mut config: EGLConfig = configs[0];
-        let mut matched_visual = 0;
+        let mut matched_config: Option<EGLConfig> = None;
         for &cand in &configs[..(num_configs as usize)] {
             let mut visual_id: EGLint = 0;
             if egl_get_config_attrib(display, cand, EGL_NATIVE_VISUAL_ID, &mut visual_id)
                 == EGL_TRUE
                 && visual_id == target_visual
             {
-                config = cand;
-                matched_visual = visual_id;
+                matched_config = Some(cand);
                 break;
             }
         }
+        let Some(config) = matched_config else {
+            bail!(
+                "no EGL config matched required EGL_NATIVE_VISUAL_ID 0x{:08x} ({num_configs} candidates checked)",
+                target_visual
+            );
+        };
+        let matched_visual = target_visual;
         debug!(
             num_configs,
             ten_bit,
@@ -308,6 +369,7 @@ impl GlesCompositor {
                 egl_get_error()
             );
         }
+        init_guard.context = context;
 
         let surface = if let Some(create_plat) = egl_create_platform_window_surface {
             create_plat(display, config, gbm_surface_ptr, std::ptr::null())
@@ -321,6 +383,7 @@ impl GlesCompositor {
                 matched_visual
             );
         }
+        init_guard.surface = surface;
 
         if egl_make_current(display, surface, surface, context) != EGL_TRUE {
             bail!(
@@ -338,6 +401,7 @@ impl GlesCompositor {
         let gl_link_program: FnGlLinkProgram = *gles_lib.get(b"glLinkProgram\0")?;
         let gl_get_programiv: FnGlGetProgramiv = *gles_lib.get(b"glGetProgramiv\0")?;
         let gl_delete_shader: FnGlDeleteShader = *gles_lib.get(b"glDeleteShader\0")?;
+        let gl_delete_program: FnGlDeleteProgram = *gles_lib.get(b"glDeleteProgram\0")?;
         let gl_use_program: FnGlUseProgram = *gles_lib.get(b"glUseProgram\0")?;
         let gl_get_attrib: FnGlGetAttribLocation = *gles_lib.get(b"glGetAttribLocation\0")?;
         let gl_get_uniform: FnGlGetUniformLocation = *gles_lib.get(b"glGetUniformLocation\0")?;
@@ -414,17 +478,25 @@ impl GlesCompositor {
             gl_shader_source,
             gl_compile_shader,
             gl_get_shaderiv,
+            gl_delete_shader,
             GL_VERTEX_SHADER,
             &vs_src,
         )?;
-        let fs = compile_shader(
+        let fs = match compile_shader(
             gl_create_shader,
             gl_shader_source,
             gl_compile_shader,
             gl_get_shaderiv,
+            gl_delete_shader,
             GL_FRAGMENT_SHADER,
             &fs_src,
-        )?;
+        ) {
+            Ok(shader) => shader,
+            Err(err) => {
+                gl_delete_shader(vs);
+                return Err(err);
+            }
+        };
 
         let program = gl_create_program();
         gl_attach_shader(program, vs);
@@ -435,6 +507,7 @@ impl GlesCompositor {
         gl_delete_shader(vs);
         gl_delete_shader(fs);
         if linked == 0 {
+            gl_delete_program(program);
             bail!("failed to link GLES2 blit shader program");
         }
 
@@ -445,6 +518,8 @@ impl GlesCompositor {
         let mode_uni = gl_get_uniform(program, b"u_mode\0".as_ptr() as *const c_char);
         gl_uniform1i(tex_uni, 0);
         gl_uniform1i(mode_uni, 0);
+
+        init_guard.active = false;
 
         Ok(Self {
             _egl_lib: egl_lib,
@@ -458,12 +533,14 @@ impl GlesCompositor {
             mode_uni,
             phys_w,
             phys_h,
+            egl_make_current,
             egl_swap_buffers,
             egl_create_image_khr,
             egl_destroy_image_khr,
             egl_destroy_surface,
             egl_destroy_context,
             egl_terminate,
+            gl_delete_program,
             gl_use_program,
             gl_uniform1i,
             gl_viewport,
@@ -657,6 +734,13 @@ impl GlesCompositor {
             attribs.as_ptr(),
         );
         if image == EGL_NO_IMAGE_KHR {
+            warn!(
+                width,
+                height,
+                fourcc = format!("0x{fourcc:08x}"),
+                modifier = format!("0x{modifier:016x}"),
+                "eglCreateImageKHR failed for DMA-BUF"
+            );
             return;
         }
 
@@ -707,6 +791,26 @@ impl GlesCompositor {
 impl Drop for GlesCompositor {
     fn drop(&mut self) {
         unsafe {
+            if !self.pending_textures.is_empty() {
+                (self.gl_delete_textures)(
+                    self.pending_textures.len() as GLsizei,
+                    self.pending_textures.as_ptr(),
+                );
+                self.pending_textures.clear();
+            }
+            for image in self.pending_images.drain(..) {
+                (self.egl_destroy_image_khr)(self.display, image);
+            }
+            if self.program != 0 {
+                (self.gl_delete_program)(self.program);
+                self.program = 0;
+            }
+            (self.egl_make_current)(
+                self.display,
+                EGL_NO_SURFACE,
+                EGL_NO_SURFACE,
+                EGL_NO_CONTEXT,
+            );
             (self.egl_destroy_surface)(self.display, self.surface);
             (self.egl_destroy_context)(self.display, self.context);
             (self.egl_terminate)(self.display);
@@ -715,13 +819,37 @@ impl Drop for GlesCompositor {
 }
 
 fn wait_sync_file(fd: c_int, timeout_ms: c_int) {
-    let mut pfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    unsafe {
-        libc::poll(&mut pfd, 1, timeout_ms);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            warn!(fd, timeout_ms, "sync_file fence wait timed out");
+            return;
+        }
+        let wait_ms = remaining.as_millis().min(c_int::MAX as u128) as c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms.max(1)) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            warn!(fd, "poll on sync_file fence failed: {err}");
+            return;
+        }
+        if rc == 0 {
+            continue;
+        }
+        if (pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                warn!(fd, revents = pfd.revents, "sync_file fence poll reported error");
+            }
+            return;
+        }
     }
 }
 
@@ -739,6 +867,7 @@ unsafe fn compile_shader(
     source: FnGlShaderSource,
     compile: FnGlCompileShader,
     get_iv: FnGlGetShaderiv,
+    delete_shader: FnGlDeleteShader,
     kind: GLenum,
     src: &CStr,
 ) -> Result<GLuint> {
@@ -749,6 +878,7 @@ unsafe fn compile_shader(
     let mut ok = 0;
     get_iv(shader, GL_COMPILE_STATUS, &mut ok);
     if ok == 0 {
+        delete_shader(shader);
         bail!("failed to compile GLES2 shader (kind={kind})");
     }
     Ok(shader)

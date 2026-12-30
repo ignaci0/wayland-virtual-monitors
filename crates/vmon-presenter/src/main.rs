@@ -3,14 +3,15 @@ mod hermes;
 mod physical;
 
 use std::fs;
-use std::os::unix::net::UnixListener;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::Parser;
 use tracing::{error, info, warn};
 
@@ -145,8 +146,13 @@ fn main() -> Result<()> {
             break;
         }
 
-        if let Ok(guard) = shared.lock() {
-            if let Err(err) = physical.present(&guard.hermes.slots) {
+        let snaps = if let Ok(guard) = shared.lock() {
+            Some(physical::snapshot_slots(&guard.hermes.slots))
+        } else {
+            None
+        };
+        if let Some(snaps) = snaps {
+            if let Err(err) = physical.present_snapshots(&snaps) {
                 warn!("present failed: {err:#}");
             } else {
                 presents_total.fetch_add(1, Ordering::Relaxed);
@@ -160,6 +166,72 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_IPC_CLIENTS: usize = 8;
+
+/// Check whether the peer connected to `stream` is authorized using `SO_PEERCRED`.
+/// Allows root (uid 0), the daemon's own euid, members of the `vmon` group (if present),
+/// and the active local `seat0` session owner recorded by systemd-logind.
+fn is_peer_authorized(stream: &UnixStream) -> bool {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut libc::ucred as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return false;
+    }
+    let self_uid = unsafe { libc::geteuid() };
+    if cred.uid == 0 || cred.uid == self_uid {
+        return true;
+    }
+    if let Some(vmon_gid) = lookup_group_gid("vmon") {
+        if cred.gid == vmon_gid {
+            return true;
+        }
+    }
+    if let Some(seat_uid) = active_seat0_uid() {
+        if cred.uid == seat_uid {
+            return true;
+        }
+    }
+    false
+}
+
+fn lookup_group_gid(group_name: &str) -> Option<u32> {
+    let cname = std::ffi::CString::new(group_name).ok()?;
+    let gr = unsafe { libc::getgrnam(cname.as_ptr()) };
+    if gr.is_null() {
+        None
+    } else {
+        Some(unsafe { (*gr).gr_gid })
+    }
+}
+
+fn active_seat0_uid() -> Option<u32> {
+    let seat = fs::read_to_string("/run/systemd/seats/seat0").ok()?;
+    let session_id = seat
+        .lines()
+        .find_map(|l| l.strip_prefix("ACTIVE="))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains(".."))?;
+    let session = fs::read_to_string(format!("/run/systemd/sessions/{session_id}")).ok()?;
+    session
+        .lines()
+        .find_map(|l| l.strip_prefix("UID="))
+        .and_then(|s| s.trim().parse::<u32>().ok())
+}
+
 fn spawn_ipc_server(
     socket_path: PathBuf,
     shared: Arc<Mutex<RuntimeState>>,
@@ -167,11 +239,21 @@ fn spawn_ipc_server(
     dirty_signal: Arc<(Mutex<bool>, Condvar)>,
 ) -> Result<thread::JoinHandle<()>> {
     if let Some(parent) = socket_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("create socket dir {}", parent.display()))?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create socket dir {}", parent.display()))?;
+        }
     }
     if Path::new(&socket_path).exists() {
-        let _ = fs::remove_file(&socket_path);
+        // Avoid deleting a live sibling instance's socket; only unlink stale sockets.
+        if UnixStream::connect(&socket_path).is_ok() {
+            bail!(
+                "another vmon-presenter instance is already listening on {}",
+                socket_path.display()
+            );
+        }
+        fs::remove_file(&socket_path)
+            .with_context(|| format!("remove stale IPC socket {}", socket_path.display()))?;
     }
 
     let listener = UnixListener::bind(&socket_path)
@@ -180,13 +262,22 @@ fn spawn_ipc_server(
         .set_nonblocking(true)
         .context("set IPC socket non-blocking")?;
 
-    // Allow local desktop users to control layout switching via vmonctl.
+    // If a dedicated `vmon` group exists, tighten socket to 0o660 owned by that group;
+    // otherwise allow local connect and enforce strict SO_PEERCRED authorization per client.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o666));
+        if let Some(gid) = lookup_group_gid("vmon") {
+            if let Ok(cpath) = std::ffi::CString::new(socket_path.to_string_lossy().as_bytes()) {
+                let _ = unsafe { libc::chown(cpath.as_ptr(), u32::MAX, gid) };
+            }
+            let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o660));
+        } else {
+            let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o666));
+        }
     }
 
+    let active_clients = Arc::new(AtomicUsize::new(0));
     let handle = thread::Builder::new()
         .name("vmon-ipc".to_string())
         .spawn(move || {
@@ -194,14 +285,55 @@ fn spawn_ipc_server(
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
-                        let resp = match read_message::<_, IpcRequest>(&mut stream) {
-                            Ok(req) => handle_ipc_request(req, &shared, &running, &dirty_signal),
-                            Err(err) => IpcResponse::Error {
-                                message: format!("bad request: {err}"),
-                            },
-                        };
-                        if let Err(err) = write_message(&mut stream, &resp) {
-                            error!("failed writing IPC response: {err}");
+                        let _ = stream.set_read_timeout(Some(IPC_IO_TIMEOUT));
+                        let _ = stream.set_write_timeout(Some(IPC_IO_TIMEOUT));
+
+                        if !is_peer_authorized(&stream) {
+                            warn!("rejected unauthorized IPC client via SO_PEERCRED");
+                            let _ = write_message(
+                                &mut stream,
+                                &IpcResponse::Error {
+                                    message: "unauthorized IPC peer".to_string(),
+                                },
+                            );
+                            continue;
+                        }
+
+                        let prev = active_clients.fetch_add(1, Ordering::AcqRel);
+                        if prev >= MAX_IPC_CLIENTS {
+                            active_clients.fetch_sub(1, Ordering::AcqRel);
+                            let _ = write_message(
+                                &mut stream,
+                                &IpcResponse::Error {
+                                    message: "too many concurrent IPC clients".to_string(),
+                                },
+                            );
+                            continue;
+                        }
+
+                        let shared_c = Arc::clone(&shared);
+                        let running_c = Arc::clone(&running);
+                        let dirty_c = Arc::clone(&dirty_signal);
+                        let active_c = Arc::clone(&active_clients);
+                        let spawn_res = thread::Builder::new()
+                            .name("vmon-ipc-conn".to_string())
+                            .spawn(move || {
+                                let resp = match read_message::<_, IpcRequest>(&mut stream) {
+                                    Ok(req) => {
+                                        handle_ipc_request(req, &shared_c, &running_c, &dirty_c)
+                                    }
+                                    Err(err) => IpcResponse::Error {
+                                        message: format!("bad request: {err}"),
+                                    },
+                                };
+                                if let Err(err) = write_message(&mut stream, &resp) {
+                                    error!("failed writing IPC response: {err}");
+                                }
+                                active_c.fetch_sub(1, Ordering::AcqRel);
+                            });
+                        if spawn_res.is_err() {
+                            active_clients.fetch_sub(1, Ordering::AcqRel);
+                            warn!("failed to spawn IPC client worker thread");
                         }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -360,15 +492,25 @@ fn handle_ipc_request(
                 .iter()
                 .map(|s| s.rect.clone())
                 .collect();
-            let (orig_name, monitors) =
-                match split_monitor_in_list(&current, &target, direction, ratio.unwrap_or(0.5)) {
-                    Ok(res) => res,
-                    Err(err) => {
-                        return IpcResponse::Error {
-                            message: err.to_string(),
-                        };
-                    }
-                };
+            let max_outputs = state
+                .hermes
+                .caps
+                .output_count
+                .min(state.config.virtual_driver.max_outputs) as usize;
+            let (orig_name, monitors) = match split_monitor_in_list(
+                &current,
+                &target,
+                direction,
+                ratio.unwrap_or(0.5),
+                max_outputs,
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    return IpcResponse::Error {
+                        message: err.to_string(),
+                    };
+                }
+            };
 
             let profile = LayoutProfile {
                 description: format!("split '{orig_name}' {:?}", direction),
@@ -403,14 +545,62 @@ fn handle_ipc_request(
         }
         IpcRequest::ReloadConfig => match VmonConfig::from_file(&state.config_path) {
             Ok(new_cfg) => {
+                let live_outputs = state.hermes.caps.output_count;
+                if new_cfg.virtual_driver.max_outputs > live_outputs {
+                    return IpcResponse::Error {
+                        message: format!(
+                            "cannot reload: virtual_driver.max_outputs ({}) exceeds live Hermes-KMS output_count ({live_outputs}); restart vmon-presenter",
+                            new_cfg.virtual_driver.max_outputs
+                        ),
+                    };
+                }
+                let mut restart_fields = Vec::new();
+                if new_cfg.socket_path != state.config.socket_path {
+                    restart_fields.push("socket_path");
+                }
+                if new_cfg.physical.card != state.config.physical.card
+                    || new_cfg.physical.connector != state.config.physical.connector
+                    || new_cfg.physical.width != state.config.physical.width
+                    || new_cfg.physical.height != state.config.physical.height
+                    || new_cfg.physical.refresh_hz != state.config.physical.refresh_hz
+                {
+                    restart_fields.push("physical.*");
+                }
+                if new_cfg.virtual_driver.hdr_enable != state.config.virtual_driver.hdr_enable {
+                    restart_fields.push("virtual_driver.hdr_enable");
+                }
+                if new_cfg.virtual_driver.configfs_group
+                    != state.config.virtual_driver.configfs_group
+                {
+                    restart_fields.push("virtual_driver.configfs_group");
+                }
+                if new_cfg.virtual_driver.max_outputs != state.config.virtual_driver.max_outputs {
+                    restart_fields.push("virtual_driver.max_outputs");
+                }
+                if new_cfg.virtual_driver.monitor_name != state.config.virtual_driver.monitor_name {
+                    restart_fields.push("virtual_driver.monitor_name");
+                }
+                if new_cfg.virtual_driver.output_prefix != state.config.virtual_driver.output_prefix
+                {
+                    restart_fields.push("virtual_driver.output_prefix");
+                }
+
                 let count = new_cfg.layouts.len();
                 state.config = new_cfg;
-                IpcResponse::Ok {
-                    message: format!(
+                let msg = if restart_fields.is_empty() {
+                    format!(
                         "reloaded {} ({count} layouts available)",
                         state.config_path.display()
-                    ),
-                }
+                    )
+                } else {
+                    let note = restart_fields.join(", ");
+                    warn!("config reloaded; restart required for: {note}");
+                    format!(
+                        "reloaded {} ({count} layouts available; restart required to apply: {note})",
+                        state.config_path.display()
+                    )
+                };
+                IpcResponse::Ok { message: msg }
             }
             Err(err) => IpcResponse::Error {
                 message: format!("failed to reload config: {err}"),

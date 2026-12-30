@@ -21,6 +21,7 @@ Requires:       libdrm
 Requires:       mesa-libgbm
 Requires:       mesa-libEGL
 Requires:       mesa-libGLES
+Requires:       polkit
 Requires(post): systemd
 Requires(preun): systemd
 Requires(postun): systemd

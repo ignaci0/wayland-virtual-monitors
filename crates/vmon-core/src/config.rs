@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -71,7 +73,7 @@ pub struct VirtualDriverConfig {
     pub monitor_name: String,
     #[serde(default = "default_output_prefix")]
     pub output_prefix: String,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub hdr_enable: bool,
 }
 
@@ -82,9 +84,13 @@ impl Default for VirtualDriverConfig {
             max_outputs: default_max_outputs(),
             monitor_name: default_monitor_name(),
             output_prefix: default_output_prefix(),
-            hdr_enable: false,
+            hdr_enable: true,
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_configfs_group() -> String {
@@ -159,6 +165,28 @@ impl VirtualMonitorRect {
     }
 }
 
+const MAX_REFRESH_HZ: u32 = 1000;
+const MAX_DRIVER_STR_LEN: usize = 64;
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Validate that a ConfigFS group name is a single safe normal path component.
+pub fn is_valid_configfs_group(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_DRIVER_STR_LEN
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.chars().any(|c| c == '\0' || c == '\n' || c == '\r')
+}
+
+/// Validate that a sysfs/configfs string attribute is non-empty, bounded, and single-line.
+pub fn is_clean_single_line(s: &str) -> bool {
+    !s.trim().is_empty()
+        && s.len() <= MAX_DRIVER_STR_LEN
+        && !s.chars().any(|c| c == '\0' || c == '\n' || c == '\r')
+}
+
 impl VmonConfig {
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path_ref = path.as_ref();
@@ -176,18 +204,37 @@ impl VmonConfig {
         let path_ref = path.as_ref();
         let serialized = toml::to_string_pretty(self)
             .map_err(|e| ConfigError::Validation(format!("failed to serialize TOML: {e}")))?;
-        if let Some(parent) = path_ref.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
-                    path: parent.display().to_string(),
-                    source,
-                })?;
-            }
+        let parent = path_ref.parent().filter(|p| !p.as_os_str().is_empty());
+        if let Some(dir) = parent {
+            fs::create_dir_all(dir).map_err(|source| ConfigError::Io {
+                path: dir.display().to_string(),
+                source,
+            })?;
         }
-        fs::write(path_ref, serialized).map_err(|source| ConfigError::Io {
-            path: path_ref.display().to_string(),
-            source,
-        })?;
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = path_ref
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml");
+        let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+        let tmp_path = match parent {
+            Some(dir) => dir.join(tmp_name),
+            None => Path::new(&tmp_name).to_path_buf(),
+        };
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = File::create(&tmp_path)?;
+            f.write_all(serialized.as_bytes())?;
+            f.sync_all()?;
+            fs::rename(&tmp_path, path_ref)?;
+            Ok(())
+        })();
+        if let Err(source) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ConfigError::Io {
+                path: path_ref.display().to_string(),
+                source,
+            });
+        }
         Ok(())
     }
 
@@ -246,11 +293,71 @@ impl VmonConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.socket_path.trim().is_empty()
+            || self.socket_path.chars().any(|c| c == '\0' || c == '\n' || c == '\r')
+        {
+            return Err(ConfigError::Validation(
+                "socket_path must be a non-empty single-line path".to_string(),
+            ));
+        }
+
+        if self.physical.card.trim().is_empty()
+            || self
+                .physical
+                .card
+                .chars()
+                .any(|c| c == '\0' || c == '\n' || c == '\r')
+        {
+            return Err(ConfigError::Validation(
+                "physical.card must be non-empty (e.g. \"auto\" or \"/dev/dri/card0\")".to_string(),
+            ));
+        }
+
+        if self.physical.connector.trim().is_empty()
+            || self
+                .physical
+                .connector
+                .chars()
+                .any(|c| c == '\0' || c == '\n' || c == '\r')
+        {
+            return Err(ConfigError::Validation(
+                "physical.connector must be non-empty (e.g. \"auto\" or \"DP-1\")".to_string(),
+            ));
+        }
+
+        if self.physical.refresh_hz > MAX_REFRESH_HZ {
+            return Err(ConfigError::Validation(format!(
+                "physical.refresh_hz must be in 0..={MAX_REFRESH_HZ} (got {})",
+                self.physical.refresh_hz
+            )));
+        }
+
         if self.virtual_driver.max_outputs == 0 || self.virtual_driver.max_outputs > 8 {
             return Err(ConfigError::Validation(format!(
                 "virtual_driver.max_outputs must be in 1..=8 (got {})",
                 self.virtual_driver.max_outputs
             )));
+        }
+
+        if !is_valid_configfs_group(&self.virtual_driver.configfs_group) {
+            return Err(ConfigError::Validation(format!(
+                "virtual_driver.configfs_group '{}' must be a single path component without '/' or '..'",
+                self.virtual_driver.configfs_group
+            )));
+        }
+
+        if !is_clean_single_line(&self.virtual_driver.monitor_name) {
+            return Err(ConfigError::Validation(
+                "virtual_driver.monitor_name must be non-empty, <= 64 bytes, and single-line"
+                    .to_string(),
+            ));
+        }
+
+        if !is_clean_single_line(&self.virtual_driver.output_prefix) {
+            return Err(ConfigError::Validation(
+                "virtual_driver.output_prefix must be non-empty, <= 64 bytes, and single-line"
+                    .to_string(),
+            ));
         }
 
         if self.layouts.is_empty() {
@@ -299,8 +406,21 @@ impl VmonConfig {
             )));
         }
 
+        let resolve_rect = |m: &VirtualMonitorRect| -> VirtualMonitorRect {
+            let mut r = m.clone();
+            if r.width == 0 && phys_w > 0 {
+                r.width = phys_w.saturating_sub(r.x);
+            }
+            if r.height == 0 && phys_h > 0 {
+                r.height = phys_h.saturating_sub(r.y);
+            }
+            r
+        };
+        let resolved_mons: Vec<VirtualMonitorRect> =
+            profile.monitors.iter().map(resolve_rect).collect();
+
         let mut seen_names = HashSet::new();
-        for (i, mon) in profile.monitors.iter().enumerate() {
+        for (i, (mon, eff)) in profile.monitors.iter().zip(resolved_mons.iter()).enumerate() {
             if mon.name.trim().is_empty() {
                 return Err(ConfigError::Validation(format!(
                     "layout '{layout_name}' monitor #{i} has an empty name"
@@ -312,40 +432,50 @@ impl VmonConfig {
                     mon.name
                 )));
             }
+            if mon.refresh_hz > MAX_REFRESH_HZ {
+                return Err(ConfigError::Validation(format!(
+                    "layout '{layout_name}' monitor '{}' refresh_hz {} exceeds {MAX_REFRESH_HZ}",
+                    mon.name, mon.refresh_hz
+                )));
+            }
             if (mon.width != 0 && mon.width < 64) || (mon.height != 0 && mon.height < 64) {
                 return Err(ConfigError::Validation(format!(
                     "layout '{layout_name}' monitor '{}' dimensions {}x{} must be at least 64x64 (or 0 for full screen)",
                     mon.name, mon.width, mon.height
                 )));
             }
-            let eff_w = if mon.width == 0 && phys_w > 0 {
-                phys_w.saturating_sub(mon.x)
-            } else {
-                mon.width
-            };
-            let eff_h = if mon.height == 0 && phys_h > 0 {
-                phys_h.saturating_sub(mon.y)
-            } else {
-                mon.height
-            };
-            if phys_w > 0 && mon.x.saturating_add(eff_w) > phys_w {
+            if profile.monitors.len() > 1
+                && ((mon.width == 0 && phys_w == 0) || (mon.height == 0 && phys_h == 0))
+            {
+                return Err(ConfigError::Validation(format!(
+                    "layout '{layout_name}' monitor '{}' cannot use 0 dimensions in a multi-monitor layout without explicit physical dimensions",
+                    mon.name
+                )));
+            }
+            if (phys_w > 0 && eff.width < 64) || (phys_h > 0 && eff.height < 64) {
+                return Err(ConfigError::Validation(format!(
+                    "layout '{layout_name}' monitor '{}' resolves to {}x{} at ({}, {}), below minimum 64x64",
+                    mon.name, eff.width, eff.height, eff.x, eff.y
+                )));
+            }
+            if phys_w > 0 && eff.x.saturating_add(eff.width) > phys_w {
                 return Err(ConfigError::Validation(format!(
                     "layout '{layout_name}' monitor '{}' exceeds physical width ({} > {})",
                     mon.name,
-                    mon.x.saturating_add(eff_w),
+                    eff.x.saturating_add(eff.width),
                     phys_w
                 )));
             }
-            if phys_h > 0 && mon.y.saturating_add(eff_h) > phys_h {
+            if phys_h > 0 && eff.y.saturating_add(eff.height) > phys_h {
                 return Err(ConfigError::Validation(format!(
                     "layout '{layout_name}' monitor '{}' exceeds physical height ({} > {})",
                     mon.name,
-                    mon.y.saturating_add(eff_h),
+                    eff.y.saturating_add(eff.height),
                     phys_h
                 )));
             }
-            for other in &profile.monitors[i + 1..] {
-                if mon.overlaps(other) {
+            for other in &resolved_mons[i + 1..] {
+                if eff.overlaps(other) {
                     return Err(ConfigError::Validation(format!(
                         "layout '{layout_name}' monitors '{}' and '{}' overlap",
                         mon.name, other.name
@@ -425,5 +555,69 @@ height = 1440
         let cfg: VmonConfig = toml::from_str(raw).unwrap();
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("exceeds physical width"), "got: {err}");
+    }
+
+    #[test]
+    fn validates_effective_overlaps_bounds_and_driver_fields() {
+        // 0x0 monitor overlaps another monitor at (0, 0) once resolved.
+        let raw_overlap = r#"
+default_layout = "bad"
+[physical]
+width = 3440
+height = 1440
+[layouts.bad]
+[[layouts.bad.monitors]]
+name = "a"
+x = 0
+y = 0
+width = 0
+height = 0
+[[layouts.bad.monitors]]
+name = "b"
+x = 100
+y = 100
+width = 800
+height = 600
+"#;
+        let cfg: VmonConfig = toml::from_str(raw_overlap).unwrap();
+        assert!(cfg.validate().unwrap_err().to_string().contains("overlap"));
+
+        // x >= phys_w with width=0 resolves to 0 and must be rejected.
+        let raw_edge = r#"
+default_layout = "bad"
+[physical]
+width = 1920
+height = 1080
+[layouts.bad]
+[[layouts.bad.monitors]]
+name = "a"
+x = 1920
+y = 0
+width = 0
+height = 0
+"#;
+        let cfg: VmonConfig = toml::from_str(raw_edge).unwrap();
+        assert!(cfg.validate().unwrap_err().to_string().contains("below minimum 64x64"));
+
+        // hdr_enable defaults to true when omitted.
+        let raw_min = r#"
+default_layout = "fs"
+[physical]
+[layouts.fs]
+[[layouts.fs.monitors]]
+name = "main"
+x = 0
+y = 0
+width = 0
+height = 0
+"#;
+        let cfg: VmonConfig = toml::from_str(raw_min).unwrap();
+        cfg.validate().unwrap();
+        assert!(cfg.virtual_driver.hdr_enable);
+
+        // configfs_group traversal is rejected.
+        let mut bad = cfg.clone();
+        bad.virtual_driver.configfs_group = "../escape".to_string();
+        assert!(bad.validate().unwrap_err().to_string().contains("configfs_group"));
     }
 }

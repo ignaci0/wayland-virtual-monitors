@@ -60,6 +60,16 @@ enum SystemAction {
     TestStop,
 }
 
+fn parse_split_ratio(s: &str) -> Result<f32, String> {
+    let v: f32 = s
+        .parse()
+        .map_err(|_| format!("invalid ratio '{s}': expected a number in 0.1..=0.9"))?;
+    if !v.is_finite() || !(0.1..=0.9).contains(&v) {
+        return Err(format!("split ratio must be a finite number in 0.1..=0.9 (got {v})"));
+    }
+    Ok(v)
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Show physical display, active layout, and virtual output status
@@ -78,7 +88,7 @@ enum Commands {
         /// Split axis: horizontal (top/bottom) or vertical (left/right)
         direction: CliSplitDir,
         /// Split ratio for the first half (0.1..=0.9, default 0.5)
-        #[arg(short, long)]
+        #[arg(short, long, value_parser = parse_split_ratio)]
         ratio: Option<f32>,
     },
     /// Apply an ad-hoc geometry on the fly (e.g. `vmonctl apply 880x720+0+0 880x720+0+720 2560x1440+880+0`)
@@ -176,13 +186,19 @@ fn main() -> Result<()> {
             println!("{}", client.reload_config()?);
         }
         Commands::Service { action, unit } => {
-            let state = systemd::query_presenter_service()?;
-            let target_unit = unit.unwrap_or(state.unit_name.clone());
+            let detected = systemd::query_presenter_service()?;
+            let explicit_unit = unit.is_some();
+            let target_unit = unit.unwrap_or_else(|| detected.unit_name.clone());
             match action {
                 ServiceAction::Status => {
+                    let st = if explicit_unit {
+                        systemd::query_unit(&target_unit)?
+                    } else {
+                        detected
+                    };
                     println!(
                         "Unit: {}  Active: {} ({})  Boot: {}",
-                        state.unit_name, state.active_state, state.sub_state, state.unit_file_state
+                        st.unit_name, st.active_state, st.sub_state, st.unit_file_state
                     );
                 }
                 ServiceAction::Start => println!("{}", systemd::control_unit(&target_unit, "start")?),
@@ -190,8 +206,8 @@ fn main() -> Result<()> {
                 ServiceAction::Restart => {
                     println!("{}", systemd::control_unit(&target_unit, "restart")?)
                 }
-                ServiceAction::Enable => println!("{}", systemd::enable_unit(systemd::PROD_UNIT)?),
-                ServiceAction::Disable => println!("{}", systemd::disable_unit(systemd::PROD_UNIT)?),
+                ServiceAction::Enable => println!("{}", systemd::enable_unit(&target_unit)?),
+                ServiceAction::Disable => println!("{}", systemd::disable_unit(&target_unit)?),
                 ServiceAction::DaemonReload => println!("{}", systemd::reload_daemon()?),
             }
         }

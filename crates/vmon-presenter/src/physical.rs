@@ -1,7 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use drm::control::{
@@ -12,11 +14,33 @@ use drm::Device as DrmDevice;
 use gbm::{AsRaw, BufferObject, BufferObjectFlags, Device as GbmDevice, Format, Surface as GbmSurface};
 use tracing::{debug, info, warn};
 
-use vmon_core::config::PhysicalConfig;
+use vmon_core::config::{PhysicalConfig, VirtualMonitorRect};
 use vmon_core::hermes_uapi::{HERMES_KMS_COLORSPACE_BT2020_RGB, HERMES_KMS_COLORSPACE_DEFAULT};
 
 use crate::gles::GlesCompositor;
-use crate::hermes::VirtualOutputSlot;
+use crate::hermes::{CapturedCursor, CapturedFrame, VirtualOutputSlot};
+
+/// Lightweight snapshot of active virtual output buffers taken while holding the state mutex,
+/// so presentation (sync waits, GLES blits, page-flip waits) never blocks IPC requests.
+pub struct SlotSnapshot {
+    pub rect: VirtualMonitorRect,
+    pub frame: Option<Arc<CapturedFrame>>,
+    pub cursor: Option<Arc<CapturedCursor>>,
+}
+
+pub fn snapshot_slots(slots: &[VirtualOutputSlot]) -> Vec<SlotSnapshot> {
+    let mut snaps = Vec::with_capacity(slots.len());
+    for slot in slots {
+        if let Ok(guard) = slot.state.lock() {
+            snaps.push(SlotSnapshot {
+                rect: slot.rect.clone(),
+                frame: guard.latest_frame.as_ref().map(Arc::clone),
+                cursor: guard.latest_cursor.as_ref().map(Arc::clone),
+            });
+        }
+    }
+    snaps
+}
 
 pub struct Card(File);
 
@@ -61,7 +85,7 @@ pub struct PhysicalDisplay {
 
 impl PhysicalDisplay {
     pub fn probe_only(cfg: &PhysicalConfig) -> Result<PhysicalInfo> {
-        let (card_path, card) = open_physical_card(&cfg.card)?;
+        let (card_path, card) = open_physical_card(cfg)?;
         let (_conn, conn_name, _crtc, mode) = select_connector_and_mode(&card, cfg)?;
         Ok(PhysicalInfo {
             card_path,
@@ -73,7 +97,7 @@ impl PhysicalDisplay {
     }
 
     pub fn open(cfg: &PhysicalConfig, hdr_enable: bool) -> Result<Self> {
-        let (card_path, card) = open_physical_card(&cfg.card)?;
+        let (card_path, card) = open_physical_card(cfg)?;
         let (connector_handle, connector_name, crtc_handle, mode) =
             select_connector_and_mode(&card, cfg)?;
 
@@ -156,23 +180,12 @@ impl PhysicalDisplay {
         })
     }
 
-    pub fn present(&mut self, slots: &[VirtualOutputSlot]) -> Result<()> {
-        // Snapshot Arc handles to frames & cursors so their DMA-BUF fds stay alive
-        // until AFTER glFinish() completes in end_frame_and_swap().
-        let mut frame_snaps = Vec::with_capacity(slots.len());
-        let mut cursor_snaps = Vec::with_capacity(slots.len());
+    pub fn present_snapshots(&mut self, snaps: &[SlotSnapshot]) -> Result<()> {
         let mut desired_hdr: Option<(u32, [u8; 32])> = None;
-
-        for slot in slots {
-            if let Ok(guard) = slot.state.lock() {
-                if let Some(ref frame) = guard.latest_frame {
-                    if frame.hdr_valid && desired_hdr.is_none() {
-                        desired_hdr = Some((frame.colorspace, frame.hdr_metadata));
-                    }
-                    frame_snaps.push((slot.rect.clone(), std::sync::Arc::clone(frame)));
-                }
-                if let Some(ref cursor) = guard.latest_cursor {
-                    cursor_snaps.push((slot.rect.clone(), std::sync::Arc::clone(cursor)));
+        for snap in snaps {
+            if let Some(ref frame) = snap.frame {
+                if frame.hdr_valid && desired_hdr.is_none() {
+                    desired_hdr = Some((frame.colorspace, frame.hdr_metadata));
                 }
             }
         }
@@ -185,28 +198,30 @@ impl PhysicalDisplay {
         self.compositor.begin_frame();
 
         // 1. Blit every active virtual monitor into its configured physical region.
-        for (rect, frame) in &frame_snaps {
-            let convert_sdr_to_pq = phys_hdr && !frame.hdr_valid;
-            self.compositor.blit_frame(
-                frame,
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
-                convert_sdr_to_pq,
-            );
+        for snap in snaps {
+            if let Some(ref frame) = snap.frame {
+                let convert_sdr_to_pq = phys_hdr && !frame.hdr_valid;
+                self.compositor.blit_frame(
+                    frame,
+                    snap.rect.x,
+                    snap.rect.y,
+                    snap.rect.width,
+                    snap.rect.height,
+                    convert_sdr_to_pq,
+                );
+            }
         }
 
         // 2. Overlay any visible hardware cursor plane on top.
-        for (rect, cursor) in &cursor_snaps {
-            // Cursor buffers are sRGB ARGB8888; convert to PQ when physical output is HDR.
-            self.compositor
-                .blit_cursor(cursor, rect.x, rect.y, phys_hdr);
+        for snap in snaps {
+            if let Some(ref cursor) = snap.cursor {
+                // Cursor buffers are sRGB ARGB8888; convert to PQ when physical output is HDR.
+                self.compositor
+                    .blit_cursor(cursor, snap.rect.x, snap.rect.y, phys_hdr);
+            }
         }
 
         self.compositor.end_frame_and_swap()?;
-        drop(frame_snaps);
-        drop(cursor_snaps);
 
         let next_bo = unsafe {
             self.surface
@@ -328,13 +343,19 @@ impl PhysicalDisplay {
 
     fn wait_page_flip(&self) -> Result<()> {
         let fd = self.card.0.as_raw_fd();
+        let deadline = Instant::now() + Duration::from_secs(1);
         loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                bail!("timed out waiting for DRM page flip completion");
+            }
+            let wait_ms = remaining.as_millis().min(200) as i32;
             let mut pfd = libc::pollfd {
                 fd,
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let rc = unsafe { libc::poll(&mut pfd, 1, 200) };
+            let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms.max(1)) };
             if rc < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.raw_os_error() == Some(libc::EINTR) {
@@ -343,8 +364,7 @@ impl PhysicalDisplay {
                 bail!("poll on DRM fd failed: {err}");
             }
             if rc == 0 {
-                debug!("page flip wait timed out");
-                return Ok(());
+                continue;
             }
             for ev in self.card.receive_events().context("receive DRM events")? {
                 if matches!(ev, Event::PageFlip(_)) {
@@ -375,18 +395,24 @@ impl Drop for PhysicalDisplay {
     }
 }
 
-fn open_physical_card(card_cfg: &str) -> Result<(String, Card)> {
-    if card_cfg != "auto" {
+fn open_physical_card(cfg: &PhysicalConfig) -> Result<(String, Card)> {
+    if cfg.card != "auto" {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(card_cfg)
-            .with_context(|| format!("open physical DRM card {card_cfg}"))?;
-        return Ok((card_cfg.to_string(), Card(file)));
+            .open(&cfg.card)
+            .with_context(|| format!("open physical DRM card {}", cfg.card))?;
+        return Ok((cfg.card.clone(), Card(file)));
     }
 
     for idx in 0..16 {
         let path = format!("/dev/dri/card{idx}");
+        if !std::path::Path::new(&path).exists() {
+            continue;
+        }
+        if crate::hermes::is_hermes_drm_node(&path) {
+            continue;
+        }
         let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else {
             continue;
         };
@@ -396,13 +422,23 @@ fn open_physical_card(card_cfg: &str) -> Result<(String, Card)> {
         };
         for &conn_h in res.connectors() {
             if let Ok(conn) = card.get_connector(conn_h, false) {
-                if conn.state() == connector::State::Connected {
-                    return Ok((path, card));
+                if conn.state() != connector::State::Connected {
+                    continue;
                 }
+                if cfg.connector != "auto" {
+                    let name = format!("{}-{}", conn.interface().as_str(), conn.interface_id());
+                    if name != cfg.connector {
+                        continue;
+                    }
+                }
+                return Ok((path, card));
             }
         }
     }
-    bail!("no physical DRM card with a connected monitor found under /dev/dri/card*")
+    bail!(
+        "no physical DRM card with a connected monitor matching '{}' found under /dev/dri/card*",
+        cfg.connector
+    )
 }
 
 fn select_connector_and_mode(
@@ -410,6 +446,20 @@ fn select_connector_and_mode(
     cfg: &PhysicalConfig,
 ) -> Result<(connector::Handle, String, crtc::Handle, Mode)> {
     let res = card.resource_handles().context("drmModeGetResources")?;
+    let mut used_crtcs: HashSet<crtc::Handle> = HashSet::new();
+    for &c_h in res.connectors() {
+        if let Ok(c) = card.get_connector(c_h, false) {
+            if let Some(enc_h) = c.current_encoder() {
+                if let Ok(enc) = card.get_encoder(enc_h) {
+                    if let Some(crtc_h) = enc.crtc() {
+                        used_crtcs.insert(crtc_h);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut last_mode_err: Option<anyhow::Error> = None;
     for &conn_h in res.connectors() {
         let Ok(conn) = card.get_connector(conn_h, true) else {
             continue;
@@ -422,17 +472,53 @@ fn select_connector_and_mode(
             continue;
         }
 
-        let mode = choose_mode(conn.modes(), cfg.width, cfg.height, cfg.refresh_hz)?;
+        let mode = match choose_mode(conn.modes(), cfg.width, cfg.height, cfg.refresh_hz) {
+            Ok(m) => m,
+            Err(err) => {
+                if cfg.connector == "auto" {
+                    debug!(connector = %name, "skipping connector: {err}");
+                    last_mode_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+
         let crtc_h = conn
             .current_encoder()
             .and_then(|enc_h| card.get_encoder(enc_h).ok())
             .and_then(|enc| enc.crtc())
+            .or_else(|| {
+                let mut first_compat = None;
+                for &enc_h in conn.encoders() {
+                    let Ok(enc) = card.get_encoder(enc_h) else {
+                        continue;
+                    };
+                    let compat = enc.possible_crtcs();
+                    for candidate in res.filter_crtcs(compat) {
+                        if !used_crtcs.contains(&candidate) {
+                            return Some(candidate);
+                        }
+                        if first_compat.is_none() {
+                            first_compat = Some(candidate);
+                        }
+                    }
+                }
+                first_compat
+            })
+            .or_else(|| res.crtcs().iter().copied().find(|c| !used_crtcs.contains(c)))
             .or_else(|| res.crtcs().first().copied())
             .context("no available CRTC for physical connector")?;
 
         return Ok((conn_h, name, crtc_h, mode));
     }
 
+    if let Some(err) = last_mode_err {
+        bail!(
+            "no connected physical connector matching '{}' had a usable mode (last error: {err})",
+            cfg.connector
+        );
+    }
     bail!(
         "no connected physical connector matching '{}' found",
         cfg.connector

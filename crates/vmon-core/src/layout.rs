@@ -6,7 +6,13 @@ use crate::ipc::SplitDirection;
 /// Parse a monitor specification string in `[name=]WxH+X+Y` format.
 pub fn parse_monitor_spec(spec: &str, idx: usize) -> Result<VirtualMonitorRect> {
     let (name, geom) = match spec.split_once('=') {
-        Some((n, g)) => (n.trim().to_string(), g.trim()),
+        Some((n, g)) => {
+            let trimmed = n.trim();
+            if trimmed.is_empty() {
+                bail!("monitor name cannot be empty in '{spec}'");
+            }
+            (trimmed.to_string(), g.trim())
+        }
         None => (format!("mon-{idx}"), spec.trim()),
     };
 
@@ -35,6 +41,9 @@ pub fn parse_monitor_spec(spec: &str, idx: usize) -> Result<VirtualMonitorRect> 
     let height: u32 = h_str
         .parse()
         .with_context(|| format!("invalid height '{h_str}' in '{spec}'"))?;
+    if width == 0 || height == 0 {
+        bail!("monitor dimensions must be greater than 0 in '{spec}'");
+    }
     let x: u32 = x_str
         .parse()
         .with_context(|| format!("invalid x offset '{x_str}' in '{spec}'"))?;
@@ -52,15 +61,23 @@ pub fn parse_monitor_spec(spec: &str, idx: usize) -> Result<VirtualMonitorRect> 
     })
 }
 
-/// Split one monitor inside `monitors` (matched by name or numeric index) along `direction`.
+/// Split one monitor inside `monitors` (matched by name or numeric index) along `direction`,
+/// enforcing `max_outputs`.
 pub fn split_monitor_in_list(
     monitors: &[VirtualMonitorRect],
     target: &str,
     direction: SplitDirection,
     ratio: f32,
+    max_outputs: usize,
 ) -> Result<(String, Vec<VirtualMonitorRect>)> {
     if !(0.1..=0.9).contains(&ratio) {
         bail!("split ratio must be between 0.1 and 0.9 (got {ratio})");
+    }
+    if max_outputs > 0 && monitors.len() >= max_outputs {
+        bail!(
+            "cannot split: layout already has {} monitors (max_outputs = {max_outputs})",
+            monitors.len()
+        );
     }
 
     let idx = monitors
@@ -200,7 +217,11 @@ pub fn resize_to_aspect(
     match lock {
         AspectLock::Height => {
             let raw_w = ((mon.height as f64) * (aspect_w as f64) / (aspect_h as f64)).round() as u32;
-            let mut new_w = (raw_w & !1).clamp(64, phys_w.max(64));
+            let mut new_w = if phys_w > 0 {
+                (raw_w & !1).clamp(64, phys_w.max(64))
+            } else {
+                (raw_w & !1).max(64)
+            };
             if phys_w > 0 && new_w > phys_w {
                 new_w = phys_w;
             }
@@ -211,7 +232,11 @@ pub fn resize_to_aspect(
         }
         AspectLock::Width => {
             let raw_h = ((mon.width as f64) * (aspect_h as f64) / (aspect_w as f64)).round() as u32;
-            let mut new_h = (raw_h & !1).clamp(64, phys_h.max(64));
+            let mut new_h = if phys_h > 0 {
+                (raw_h & !1).clamp(64, phys_h.max(64))
+            } else {
+                (raw_h & !1).max(64)
+            };
             if phys_h > 0 && new_h > phys_h {
                 new_h = phys_h;
             }
@@ -256,86 +281,96 @@ pub fn resolve_overlaps(
     }
     clamp_to_physical(&mut monitors[active_idx], phys_w, phys_h);
 
-    for j in 0..monitors.len() {
-        if j == active_idx {
-            continue;
-        }
-        let a = monitors[active_idx].clone();
-        let b = &mut monitors[j];
-        if !a.overlaps(b) {
-            continue;
-        }
+    let max_iters = monitors.len().saturating_mul(4).max(8);
+    for _ in 0..max_iters {
+        let mut changed = false;
+        for j in 0..monitors.len() {
+            if j == active_idx {
+                continue;
+            }
+            let a = monitors[active_idx].clone();
+            let b = &mut monitors[j];
+            if !a.overlaps(b) {
+                continue;
+            }
+            changed = true;
 
-        let ox1 = a.x.max(b.x);
-        let ox2 = a.right().min(b.right());
-        let oy1 = a.y.max(b.y);
-        let oy2 = a.bottom().min(b.bottom());
-        let overlap_w = ox2.saturating_sub(ox1);
-        let overlap_h = oy2.saturating_sub(oy1);
+            let ox1 = a.x.max(b.x);
+            let ox2 = a.right().min(b.right());
+            let oy1 = a.y.max(b.y);
+            let oy2 = a.bottom().min(b.bottom());
+            let overlap_w = ox2.saturating_sub(ox1);
+            let overlap_h = oy2.saturating_sub(oy1);
 
-        if overlap_w <= overlap_h {
-            // Horizontal penetration: trim neighbor's left or right edge by `overlap_w`.
-            let a_center_x = a.x as i64 * 2 + a.width as i64;
-            let b_center_x = b.x as i64 * 2 + b.width as i64;
-            if b_center_x >= a_center_x {
-                // Active pane ate into neighbor's left side.
-                let new_x = a.right();
-                let new_w = b.right().saturating_sub(new_x);
-                if new_w >= 64 {
-                    b.x = new_x;
-                    b.width = new_w;
+            if overlap_w <= overlap_h {
+                // Horizontal penetration: trim neighbor's left or right edge by `overlap_w`.
+                let a_center_x = a.x as i64 * 2 + a.width as i64;
+                let b_center_x = b.x as i64 * 2 + b.width as i64;
+                if b_center_x >= a_center_x {
+                    // Active pane ate into neighbor's left side.
+                    let new_x = a.right();
+                    let new_w = b.right().saturating_sub(new_x);
+                    if new_w >= 64 {
+                        b.x = new_x;
+                        b.width = new_w;
+                    } else {
+                        // Stop active pane from crushing neighbor below 64px.
+                        b.x = b.right().saturating_sub(64);
+                        b.width = 64;
+                        let limit_right = b.x;
+                        monitors[active_idx].width =
+                            limit_right.saturating_sub(monitors[active_idx].x).max(64);
+                    }
                 } else {
-                    // Stop active pane from crushing neighbor below 64px.
-                    b.x = b.right().saturating_sub(64);
-                    b.width = 64;
-                    let limit_right = b.x;
-                    monitors[active_idx].width =
-                        limit_right.saturating_sub(monitors[active_idx].x).max(64);
+                    // Active pane ate into neighbor's right side.
+                    let new_w = a.x.saturating_sub(b.x);
+                    if new_w >= 64 {
+                        b.width = new_w;
+                    } else {
+                        b.width = 64;
+                        let min_a_x = b.right();
+                        let a_right = monitors[active_idx].right();
+                        monitors[active_idx].x = min_a_x;
+                        monitors[active_idx].width = a_right.saturating_sub(min_a_x).max(64);
+                    }
                 }
             } else {
-                // Active pane ate into neighbor's right side.
-                let new_w = a.x.saturating_sub(b.x);
-                if new_w >= 64 {
-                    b.width = new_w;
+                // Vertical penetration: trim neighbor's top or bottom edge by `overlap_h`.
+                let a_center_y = a.y as i64 * 2 + a.height as i64;
+                let b_center_y = b.y as i64 * 2 + b.height as i64;
+                if b_center_y >= a_center_y {
+                    // Active pane ate into neighbor's top side.
+                    let new_y = a.bottom();
+                    let new_h = b.bottom().saturating_sub(new_y);
+                    if new_h >= 64 {
+                        b.y = new_y;
+                        b.height = new_h;
+                    } else {
+                        b.y = b.bottom().saturating_sub(64);
+                        b.height = 64;
+                        let limit_bottom = b.y;
+                        monitors[active_idx].height =
+                            limit_bottom.saturating_sub(monitors[active_idx].y).max(64);
+                    }
                 } else {
-                    b.width = 64;
-                    let min_a_x = b.right();
-                    let a_right = monitors[active_idx].right();
-                    monitors[active_idx].x = min_a_x;
-                    monitors[active_idx].width = a_right.saturating_sub(min_a_x).max(64);
+                    // Active pane ate into neighbor's bottom side.
+                    let new_h = a.y.saturating_sub(b.y);
+                    if new_h >= 64 {
+                        b.height = new_h;
+                    } else {
+                        b.height = 64;
+                        let min_a_y = b.bottom();
+                        let a_bottom = monitors[active_idx].bottom();
+                        monitors[active_idx].y = min_a_y;
+                        monitors[active_idx].height = a_bottom.saturating_sub(min_a_y).max(64);
+                    }
                 }
             }
-        } else {
-            // Vertical penetration: trim neighbor's top or bottom edge by `overlap_h`.
-            let a_center_y = a.y as i64 * 2 + a.height as i64;
-            let b_center_y = b.y as i64 * 2 + b.height as i64;
-            if b_center_y >= a_center_y {
-                // Active pane ate into neighbor's top side.
-                let new_y = a.bottom();
-                let new_h = b.bottom().saturating_sub(new_y);
-                if new_h >= 64 {
-                    b.y = new_y;
-                    b.height = new_h;
-                } else {
-                    b.y = b.bottom().saturating_sub(64);
-                    b.height = 64;
-                    let limit_bottom = b.y;
-                    monitors[active_idx].height =
-                        limit_bottom.saturating_sub(monitors[active_idx].y).max(64);
-                }
-            } else {
-                // Active pane ate into neighbor's bottom side.
-                let new_h = a.y.saturating_sub(b.y);
-                if new_h >= 64 {
-                    b.height = new_h;
-                } else {
-                    b.height = 64;
-                    let min_a_y = b.bottom();
-                    let a_bottom = monitors[active_idx].bottom();
-                    monitors[active_idx].y = min_a_y;
-                    monitors[active_idx].height = a_bottom.saturating_sub(min_a_y).max(64);
-                }
-            }
+            clamp_to_physical(&mut monitors[active_idx], phys_w, phys_h);
+            clamp_to_physical(&mut monitors[j], phys_w, phys_h);
+        }
+        if !changed {
+            break;
         }
     }
 }
@@ -520,6 +555,51 @@ mod tests {
     fn rejects_invalid_spec() {
         assert!(parse_monitor_spec("880x720", 0).is_err());
         assert!(parse_monitor_spec("880+0+0", 0).is_err());
+        assert!(parse_monitor_spec("=880x720+0+0", 0).is_err());
+        assert!(parse_monitor_spec("0x0+0+0", 0).is_err());
+    }
+
+    #[test]
+    fn resize_to_aspect_does_not_collapse_when_physical_is_zero() {
+        let mut m = VirtualMonitorRect {
+            name: "main".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 0,
+        };
+        resize_to_aspect(&mut m, 16, 9, AspectLock::Height, 0, 0);
+        assert_eq!(m.width, 1920);
+        assert_eq!(m.height, 1080);
+
+        resize_to_aspect(&mut m, 16, 9, AspectLock::Width, 0, 0);
+        assert_eq!(m.width, 1920);
+        assert_eq!(m.height, 1080);
+    }
+
+    #[test]
+    fn split_enforces_max_outputs() {
+        let base = vec![
+            VirtualMonitorRect {
+                name: "a".into(),
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                refresh_hz: 0,
+            },
+            VirtualMonitorRect {
+                name: "b".into(),
+                x: 800,
+                y: 0,
+                width: 800,
+                height: 600,
+                refresh_hz: 0,
+            },
+        ];
+        let err = split_monitor_in_list(&base, "a", SplitDirection::Vertical, 0.5, 2).unwrap_err();
+        assert!(err.to_string().contains("max_outputs"), "got: {err}");
     }
 
     #[test]
@@ -544,7 +624,7 @@ mod tests {
         ];
 
         let (orig, res) =
-            split_monitor_in_list(&base, "left", SplitDirection::Horizontal, 0.5).unwrap();
+            split_monitor_in_list(&base, "left", SplitDirection::Horizontal, 0.5, 4).unwrap();
         assert_eq!(orig, "left");
         assert_eq!(res.len(), 3);
         assert_eq!(res[0].height, 720);

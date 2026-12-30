@@ -39,13 +39,29 @@ case "$cmd" in
         mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
 
         echo "[2/5] Installing RAM-only udev rule ($RAM_RULE)..."
+        DETECTED_CARD=""
+        for d in /sys/class/drm/card[0-9]*; do
+            case "$(basename "$d")" in *-*) continue;; esac
+            if readlink -f "$d/device/driver" 2>/dev/null | grep -q hermes; then continue; fi
+            for st in "$d"/card*-*/status; do
+                if [[ -f "$st" && "$(cat "$st")" == "connected" ]]; then
+                    DETECTED_CARD="$(basename "$d")"
+                    break 2
+                fi
+            done
+        done
+        if [[ -z "$DETECTED_CARD" ]]; then
+            echo "ERROR: could not auto-detect physical DRM card under /sys/class/drm" >&2
+            exit 1
+        fi
         mkdir -p /run/udev/rules.d
-        cp "$REPO_DIR/packaging/99-vmon-seat.rules" "$RAM_RULE"
+        sed "s|KERNEL==\"card[0-9]*\"|KERNEL==\"$DETECTED_CARD\"|g" \
+            "$REPO_DIR/packaging/99-vmon-seat.rules" > "$RAM_RULE"
         udevadm control --reload-rules
         udevadm trigger --subsystem-match=drm
         udevadm settle
 
-        echo "[3/5] Stopping display-manager to release DRM master on /dev/dri/card1..."
+        echo "[3/5] Stopping display-manager to release DRM master on /dev/dri/$DETECTED_CARD..."
         systemctl stop display-manager || true
         # Stop any active kmscon consoles holding card1
         systemctl stop 'kmsconvt@*.service' || true
@@ -54,9 +70,14 @@ case "$cmd" in
         echo "[4/5] Starting $UNIT (with auto-restart on failure)..."
         systemctl stop "$UNIT" 2>/dev/null || true
         systemctl reset-failed "$UNIT" 2>/dev/null || true
+        ON_FAILURE_ARGS=()
+        if [[ -f /etc/systemd/system/vmon-fallback.service || -f /usr/lib/systemd/system/vmon-fallback.service ]]; then
+            ON_FAILURE_ARGS=(-p OnFailure=vmon-fallback.service)
+        fi
         systemd-run --unit="$UNIT" --description="vmon-presenter RAM test" \
             -p Restart=on-failure \
             -p RestartSec=1 \
+            "${ON_FAILURE_ARGS[@]}" \
             "$PRESENTER" --config "$CONFIG"
         sleep 1
 

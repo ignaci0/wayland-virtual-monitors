@@ -1,8 +1,9 @@
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::f64::consts::PI;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc;
 
 use gtk4::cairo;
 use gtk4::glib;
@@ -33,6 +34,7 @@ struct AppState {
     phys_width: u32,
     phys_height: u32,
     phys_refresh_hz: u32,
+    max_outputs: usize,
     active_layout: String,
     editing_layout: String,
     daemon_status: Option<DaemonStatus>,
@@ -42,6 +44,7 @@ struct AppState {
     draft_monitors: Vec<VirtualMonitorRect>,
     selected_idx: Option<usize>,
     dirty: bool,
+    last_error: Option<String>,
 }
 
 impl AppState {
@@ -53,6 +56,7 @@ impl AppState {
             phys_width: 3440,
             phys_height: 1440,
             phys_refresh_hz: 100,
+            max_outputs: 4,
             active_layout: "fullscreen".to_string(),
             editing_layout: "fullscreen".to_string(),
             daemon_status: None,
@@ -62,12 +66,15 @@ impl AppState {
             draft_monitors: Vec::new(),
             selected_idx: None,
             dirty: false,
+            last_error: None,
         };
         s.refresh_from_daemon();
         s
     }
 
     fn refresh_from_daemon(&mut self) {
+        let mut errors = Vec::new();
+
         if let Ok(st) = self.client.status() {
             self.phys_width = st.physical_width.max(1);
             self.phys_height = st.physical_height.max(1);
@@ -91,46 +98,67 @@ impl AppState {
             self.daemon_status = None;
         }
 
-        if let Ok(cfg) = VmonConfig::from_file(&self.config_path) {
-            if self.daemon_status.is_none() && cfg.physical.width > 0 && cfg.physical.height > 0 {
-                self.phys_width = cfg.physical.width;
-                self.phys_height = cfg.physical.height;
-            }
-            let (pw, ph) = (self.phys_width, self.phys_height);
-            self.preset_profiles = cfg
-                .layouts
-                .iter()
-                .map(|(k, v)| (k.clone(), v.resolved(pw, ph)))
-                .collect();
-            self.saved_profiles = self.preset_profiles.clone();
-            self.layout_order = cfg.ordered_layout_names();
-            if self.draft_monitors.is_empty() {
-                if let Some(prof) = self.preset_profiles.get(&cfg.default_layout) {
-                    self.active_layout = cfg.default_layout.clone();
-                    self.editing_layout = cfg.default_layout.clone();
-                    self.draft_monitors = prof.monitors.clone();
-                    self.selected_idx = Some(0);
+        match VmonConfig::from_file(&self.config_path) {
+            Ok(cfg) => {
+                self.max_outputs = cfg.virtual_driver.max_outputs as usize;
+                if self.daemon_status.is_none()
+                    && cfg.physical.width > 0
+                    && cfg.physical.height > 0
+                {
+                    self.phys_width = cfg.physical.width;
+                    self.phys_height = cfg.physical.height;
                 }
+                let (pw, ph) = (self.phys_width, self.phys_height);
+                self.preset_profiles = cfg
+                    .layouts
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.resolved(pw, ph)))
+                    .collect();
+                self.saved_profiles = self.preset_profiles.clone();
+                self.layout_order = cfg.ordered_layout_names();
+                if self.draft_monitors.is_empty() {
+                    if let Some(prof) = self.preset_profiles.get(&cfg.default_layout) {
+                        self.active_layout = cfg.default_layout.clone();
+                        self.editing_layout = cfg.default_layout.clone();
+                        self.draft_monitors = prof.monitors.clone();
+                        self.selected_idx = Some(0);
+                    }
+                }
+            }
+            Err(err) => {
+                errors.push(format!("Config error ({}): {err}", self.config_path.display()));
             }
         }
 
-        if let Ok((active, layouts)) = self.client.list_layouts() {
-            self.active_layout = active;
-            for l in layouts {
-                if !self.layout_order.contains(&l.name) {
-                    self.layout_order.push(l.name.clone());
+        match self.client.list_layouts() {
+            Ok((active, layouts)) => {
+                self.active_layout = active;
+                for l in layouts {
+                    if !self.layout_order.contains(&l.name) {
+                        self.layout_order.push(l.name.clone());
+                    }
+                    if !l.monitors.is_empty() {
+                        self.preset_profiles.insert(
+                            l.name,
+                            LayoutProfile {
+                                description: l.description,
+                                monitors: l.monitors,
+                            },
+                        );
+                    }
                 }
-                if !l.monitors.is_empty() {
-                    self.preset_profiles.insert(
-                        l.name,
-                        LayoutProfile {
-                            description: l.description,
-                            monitors: l.monitors,
-                        },
-                    );
+            }
+            Err(err) => {
+                if self.daemon_status.is_some() {
+                    errors.push(format!("list_layouts failed: {err}"));
                 }
             }
         }
+        self.last_error = if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join(" • "))
+        };
         self.sync_layout_order();
     }
 
@@ -144,57 +172,70 @@ impl AppState {
         }
     }
 
-    fn reorder_layout(&mut self, from_name: &str, to_name: &str) -> bool {
+    fn reorder_layout(&mut self, from_name: &str, to_name: &str) -> Result<bool, String> {
         self.sync_layout_order();
         let Some(from_idx) = self.layout_order.iter().position(|n| n == from_name) else {
-            return false;
+            return Ok(false);
         };
         let Some(to_idx) = self.layout_order.iter().position(|n| n == to_name) else {
-            return false;
+            return Ok(false);
         };
         if from_idx == to_idx {
-            return false;
+            return Ok(false);
         }
         let item = self.layout_order.remove(from_idx);
         self.layout_order.insert(to_idx, item);
-        self.persist_layout_order();
-        true
+        if let Err(err) = self.persist_layout_order() {
+            let item = self.layout_order.remove(to_idx);
+            self.layout_order.insert(from_idx, item);
+            return Err(err);
+        }
+        Ok(true)
     }
 
-    fn move_editing_layout(&mut self, delta: isize) -> bool {
+    fn move_editing_layout(&mut self, delta: isize) -> Result<bool, String> {
         self.sync_layout_order();
         let Some(idx) = self
             .layout_order
             .iter()
             .position(|n| n == &self.editing_layout)
         else {
-            return false;
+            return Ok(false);
         };
-        let new_idx = (idx as isize + delta).clamp(0, self.layout_order.len().saturating_sub(1) as isize) as usize;
+        let new_idx = (idx as isize + delta)
+            .clamp(0, self.layout_order.len().saturating_sub(1) as isize) as usize;
         if new_idx == idx {
-            return false;
+            return Ok(false);
         }
         let item = self.layout_order.remove(idx);
         self.layout_order.insert(new_idx, item);
-        self.persist_layout_order();
-        true
+        if let Err(err) = self.persist_layout_order() {
+            let item = self.layout_order.remove(new_idx);
+            self.layout_order.insert(idx, item);
+            return Err(err);
+        }
+        Ok(true)
     }
 
-    fn persist_layout_order(&mut self) {
+    fn persist_layout_order(&mut self) -> Result<(), String> {
         let write_path = if !systemd::is_root() {
             VmonConfig::user_config_path().unwrap_or_else(|| self.config_path.clone())
         } else {
             self.config_path.clone()
         };
-        let base_cfg = VmonConfig::from_file(&write_path)
-            .or_else(|_| VmonConfig::from_file(&self.config_path));
-        if let Ok(mut cfg) = base_cfg {
-            cfg.layout_order = self.layout_order.clone();
-            if cfg.save_to_file(&write_path).is_ok() {
-                self.config_path = write_path;
-                let _ = self.client.reload_config();
-            }
+        let mut cfg = VmonConfig::from_file(&write_path)
+            .or_else(|_| VmonConfig::from_file(&self.config_path))
+            .map_err(|e| format!("failed to read config: {e}"))?;
+        cfg.layout_order = self.layout_order.clone();
+        cfg.save_to_file(&write_path)
+            .map_err(|e| format!("failed to save layout order: {e}"))?;
+        self.config_path = write_path;
+        if self.daemon_status.is_some() {
+            self.client
+                .reload_config()
+                .map_err(|e| format!("saved layout order, but reload failed: {e}"))?;
         }
+        Ok(())
     }
 
     fn next_new_layout_name(&self) -> String {
@@ -208,21 +249,117 @@ impl AppState {
     }
 }
 
+fn validate_monitor_names(monitors: &[VirtualMonitorRect]) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for (i, m) in monitors.iter().enumerate() {
+        let trimmed = m.name.trim();
+        if trimmed.is_empty() {
+            return Err(format!("Monitor #{} name cannot be empty.", i + 1));
+        }
+        if !seen.insert(trimmed) {
+            return Err(format!("Duplicate monitor name '{trimmed}'."));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_privileged_paths(cfg_path: &Path) -> Result<(String, String), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("failed to resolve current executable: {e}"))?;
+    let exe_dir = exe
+        .parent()
+        .ok_or_else(|| "current executable has no parent directory".to_string())?;
+    let canon_dir = std::fs::canonicalize(exe_dir)
+        .map_err(|e| format!("failed to canonicalize executable dir: {e}"))?;
+    let canon_cfg = std::fs::canonicalize(cfg_path)
+        .map_err(|e| format!("failed to canonicalize config path {}: {e}", cfg_path.display()))?;
+    let dir_str = canon_dir
+        .to_str()
+        .ok_or_else(|| "executable directory path is not valid UTF-8".to_string())?
+        .to_string();
+    let cfg_str = canon_cfg
+        .to_str()
+        .ok_or_else(|| "config path is not valid UTF-8".to_string())?
+        .to_string();
+    Ok((dir_str, cfg_str))
+}
+
+fn confirm_discard_unsaved(
+    parent: &ApplicationWindow,
+    action_label: &str,
+    on_confirm: impl Fn() + 'static,
+) {
+    let dialog = gtk4::Window::builder()
+        .title("Discard unsaved changes?")
+        .transient_for(parent)
+        .modal(true)
+        .resizable(false)
+        .default_width(360)
+        .build();
+    let vbox = GtkBox::new(Orientation::Vertical, 12);
+    vbox.set_margin_top(16);
+    vbox.set_margin_bottom(16);
+    vbox.set_margin_start(18);
+    vbox.set_margin_end(18);
+
+    let msg = Label::new(Some(&format!(
+        "You have unsaved edits in the current layout. {action_label} will discard them."
+    )));
+    msg.set_wrap(true);
+    msg.set_halign(Align::Start);
+    vbox.append(&msg);
+
+    let buttons = GtkBox::new(Orientation::Horizontal, 8);
+    buttons.set_halign(Align::End);
+    let cancel_btn = Button::with_label("Cancel");
+    let discard_btn = Button::with_label("Discard");
+    discard_btn.add_css_class("destructive-action");
+    buttons.append(&cancel_btn);
+    buttons.append(&discard_btn);
+    vbox.append(&buttons);
+
+    let dlg_cancel = dialog.clone();
+    cancel_btn.connect_clicked(move |_| dlg_cancel.close());
+
+    let dlg_ok = dialog.clone();
+    discard_btn.connect_clicked(move |_| {
+        dlg_ok.close();
+        on_confirm();
+    });
+
+    dialog.set_child(Some(&vbox));
+    dialog.present();
+}
+
 fn main() -> glib::ExitCode {
     // Handle self-invoked privileged install/uninstall actions (via pkexec) without starting GTK.
     let args: Vec<String> = std::env::args().collect();
     if let Some(cmd) = args.get(1).map(|s| s.as_str()) {
         if cmd == "--privileged-install" {
-            let bin_dir = args
-                .get(2)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    std::env::current_exe()
-                        .ok()
-                        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                        .unwrap_or_else(|| PathBuf::from("."))
-                });
+            let bin_dir = match args.get(2) {
+                Some(s) => PathBuf::from(s),
+                None => match std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                {
+                    Some(d) => d,
+                    None => {
+                        eprintln!("missing binary directory and could not resolve current_exe");
+                        return glib::ExitCode::FAILURE;
+                    }
+                },
+            };
             let cfg_path = args.get(3).map(PathBuf::from);
+            if !bin_dir.is_absolute() || !bin_dir.is_dir() {
+                eprintln!("invalid binary directory: {}", bin_dir.display());
+                return glib::ExitCode::FAILURE;
+            }
+            if let Some(ref cp) = cfg_path {
+                if !cp.is_absolute() || !cp.is_file() {
+                    eprintln!("invalid config path: {}", cp.display());
+                    return glib::ExitCode::FAILURE;
+                }
+            }
             match systemd::install_system_files(&bin_dir, cfg_path.as_deref(), true) {
                 Ok(msg) => {
                     println!("{msg}");
@@ -245,19 +382,31 @@ fn main() -> glib::ExitCode {
                 }
             }
         } else if cmd == "--privileged-test-start" {
-            let bin_dir = args
-                .get(2)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    std::env::current_exe()
-                        .ok()
-                        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                        .unwrap_or_else(|| PathBuf::from("."))
-                });
+            let bin_dir = match args.get(2) {
+                Some(s) => PathBuf::from(s),
+                None => match std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                {
+                    Some(d) => d,
+                    None => {
+                        eprintln!("missing binary directory and could not resolve current_exe");
+                        return glib::ExitCode::FAILURE;
+                    }
+                },
+            };
             let cfg_path = args
                 .get(3)
                 .map(PathBuf::from)
                 .unwrap_or_else(VmonConfig::find_default_path);
+            if !bin_dir.is_absolute() || !bin_dir.is_dir() {
+                eprintln!("invalid binary directory: {}", bin_dir.display());
+                return glib::ExitCode::FAILURE;
+            }
+            if !cfg_path.is_absolute() || !cfg_path.is_file() {
+                eprintln!("invalid config path: {}", cfg_path.display());
+                return glib::ExitCode::FAILURE;
+            }
             match systemd::start_ram_test(&bin_dir, &cfg_path) {
                 Ok(msg) => {
                     println!("{msg}");
@@ -921,19 +1070,46 @@ fn build_ui(app: &Application) {
         let canvas = canvas.clone();
 
         Rc::new(move || {
-            let st = state.borrow();
-            if let Some(ref ds) = st.daemon_status {
-                subtitle_lbl.set_text(&format!(
-                    "{} • {}×{} @ {}Hz • Active: {}",
-                    ds.physical_connector,
-                    ds.physical_width,
-                    ds.physical_height,
-                    ds.physical_refresh_hz,
-                    ds.active_layout
-                ));
-            } else {
-                subtitle_lbl.set_text("Daemon offline (draft mode)");
-            }
+            // Snapshot state and release the RefCell borrow before running D-Bus probes
+            // or mutating GTK widgets (prevents re-entrant RefCell borrow panics).
+            let (subtitle_text, layout_rows, editing_layout, phys_w, phys_h, selected_mon) = {
+                let st = state.borrow();
+                let subtitle_text = if let Some(ref err) = st.last_error {
+                    err.clone()
+                } else if let Some(ref ds) = st.daemon_status {
+                    format!(
+                        "{} • {}×{} @ {}Hz • Active: {}",
+                        ds.physical_connector,
+                        ds.physical_width,
+                        ds.physical_height,
+                        ds.physical_refresh_hz,
+                        ds.active_layout
+                    )
+                } else {
+                    "Daemon offline (draft mode)".to_string()
+                };
+                let layout_rows: Vec<(String, usize, bool)> = st
+                    .layout_order
+                    .iter()
+                    .filter_map(|name| {
+                        let prof = st.preset_profiles.get(name)?;
+                        Some((name.clone(), prof.monitors.len(), *name == st.active_layout))
+                    })
+                    .collect();
+                let selected_mon = st
+                    .selected_idx
+                    .and_then(|idx| st.draft_monitors.get(idx).cloned());
+                (
+                    subtitle_text,
+                    layout_rows,
+                    st.editing_layout.clone(),
+                    st.phys_width,
+                    st.phys_height,
+                    selected_mon,
+                )
+            };
+
+            subtitle_lbl.set_text(&subtitle_text);
 
             let inst = systemd::InstallationStatus::probe();
             let active_svc = systemd::query_presenter_service().ok();
@@ -1015,11 +1191,7 @@ fn build_ui(app: &Application) {
                 layouts_sidebar_list.remove(&child);
             }
             let mut selected_row: Option<ListBoxRow> = None;
-            for name in &st.layout_order {
-                let Some(prof) = st.preset_profiles.get(name) else {
-                    continue;
-                };
-                let is_active = *name == st.active_layout;
+            for (name, mon_count, is_active) in &layout_rows {
                 let row_box = GtkBox::new(Orientation::Horizontal, 8);
                 row_box.set_margin_top(8);
                 row_box.set_margin_bottom(8);
@@ -1034,9 +1206,8 @@ fn build_ui(app: &Application) {
                 name_lbl.set_halign(Align::Start);
                 name_lbl.add_css_class("row-title");
                 let count_lbl = Label::new(Some(&format!(
-                    "{} monitor{}",
-                    prof.monitors.len(),
-                    if prof.monitors.len() == 1 { "" } else { "s" }
+                    "{mon_count} monitor{}",
+                    if *mon_count == 1 { "" } else { "s" }
                 )));
                 count_lbl.set_halign(Align::Start);
                 count_lbl.add_css_class("dim-label");
@@ -1045,7 +1216,7 @@ fn build_ui(app: &Application) {
                 text_col.append(&count_lbl);
                 row_box.append(&text_col);
 
-                if is_active {
+                if *is_active {
                     let badge = Label::new(Some("Active"));
                     badge.add_css_class("active-pill");
                     badge.set_valign(Align::Center);
@@ -1070,14 +1241,21 @@ fn build_ui(app: &Application) {
                 let target_name = name.clone();
                 let st_drop = Rc::clone(&state);
                 let sync_drop = Rc::clone(&sync_slot_inner);
+                let subtitle_drop = subtitle_lbl.clone();
                 drop_tgt.connect_drop(move |_tgt, val, _x, _y| {
                     if let Ok(from_name) = val.get::<String>() {
-                        let moved = st_drop.borrow_mut().reorder_layout(&from_name, &target_name);
-                        if moved {
-                            if let Some(f) = sync_drop.borrow().as_ref().cloned() {
-                                f();
+                        let res = st_drop.borrow_mut().reorder_layout(&from_name, &target_name);
+                        match res {
+                            Ok(true) => {
+                                if let Some(f) = sync_drop.borrow().as_ref().cloned() {
+                                    f();
+                                }
+                                return true;
                             }
-                            return true;
+                            Ok(false) => {}
+                            Err(e) => {
+                                subtitle_drop.set_text(&format!("Reorder failed: {e}"));
+                            }
                         }
                     }
                     false
@@ -1086,7 +1264,7 @@ fn build_ui(app: &Application) {
 
                 layouts_sidebar_list.append(&row);
 
-                if *name == st.editing_layout {
+                if *name == editing_layout {
                     selected_row = Some(row);
                 }
             }
@@ -1095,7 +1273,29 @@ fn build_ui(app: &Application) {
             }
             rebuilding_sidebar.set(false);
 
-            populate_inspector(&st);
+            // Populate inspector from the detached snapshot without holding any state borrow.
+            let mut snap_state = AppState {
+                client: VmonClient::default(),
+                config_path: PathBuf::new(),
+                phys_width: phys_w,
+                phys_height: phys_h,
+                phys_refresh_hz: 0,
+                max_outputs: 0,
+                active_layout: String::new(),
+                editing_layout,
+                daemon_status: None,
+                preset_profiles: BTreeMap::new(),
+                saved_profiles: BTreeMap::new(),
+                layout_order: Vec::new(),
+                draft_monitors: selected_mon.into_iter().collect(),
+                selected_idx: Some(0),
+                dirty: false,
+                last_error: None,
+            };
+            if snap_state.draft_monitors.is_empty() {
+                snap_state.selected_idx = None;
+            }
+            populate_inspector(&snap_state);
             canvas.queue_draw();
         })
     };
@@ -1105,18 +1305,26 @@ fn build_ui(app: &Application) {
     {
         let state = Rc::clone(&state);
         let sync_ui = Rc::clone(&sync_ui);
+        let subtitle_lbl = subtitle_lbl.clone();
         btn_move_up.connect_clicked(move |_| {
-            if state.borrow_mut().move_editing_layout(-1) {
-                sync_ui();
+            let res = state.borrow_mut().move_editing_layout(-1);
+            match res {
+                Ok(true) => sync_ui(),
+                Ok(false) => {}
+                Err(e) => subtitle_lbl.set_text(&format!("Reorder failed: {e}")),
             }
         });
     }
     {
         let state = Rc::clone(&state);
         let sync_ui = Rc::clone(&sync_ui);
+        let subtitle_lbl = subtitle_lbl.clone();
         btn_move_down.connect_clicked(move |_| {
-            if state.borrow_mut().move_editing_layout(1) {
-                sync_ui();
+            let res = state.borrow_mut().move_editing_layout(1);
+            match res {
+                Ok(true) => sync_ui(),
+                Ok(false) => {}
+                Err(e) => subtitle_lbl.set_text(&format!("Reorder failed: {e}")),
             }
         });
     }
@@ -1147,7 +1355,11 @@ fn build_ui(app: &Application) {
                 } else {
                     Some(0)
                 };
-                st.dirty = true;
+                st.dirty = st
+                    .saved_profiles
+                    .get(&st.editing_layout)
+                    .map(|saved| saved.monitors != st.draft_monitors)
+                    .unwrap_or(true);
                 populate_inspector(&st);
                 canvas.queue_draw();
             }
@@ -1396,6 +1608,7 @@ fn build_ui(app: &Application) {
         let state = Rc::clone(&state);
         let updating_inputs = Rc::clone(&updating_inputs);
         let canvas_ref = canvas.clone();
+        let subtitle_lbl = subtitle_lbl.clone();
         entry_name.connect_changed(move |entry| {
             if updating_inputs.get() {
                 return;
@@ -1405,12 +1618,23 @@ fn build_ui(app: &Application) {
             if let Some(mon) = st.draft_monitors.get_mut(idx) {
                 mon.name = entry.text().trim().to_string();
             }
+            let name_err = validate_monitor_names(&st.draft_monitors).err();
             let editing = st.editing_layout.clone();
             let mons = st.draft_monitors.clone();
             if let Some(prof) = st.preset_profiles.get_mut(&editing) {
                 prof.monitors = mons;
             }
             st.dirty = true;
+            drop(st);
+            match name_err {
+                None => {
+                    entry.remove_css_class("error");
+                }
+                Some(msg) => {
+                    entry.add_css_class("error");
+                    subtitle_lbl.set_text(&msg);
+                }
+            }
             canvas_ref.queue_draw();
         });
     }
@@ -1463,26 +1687,52 @@ fn build_ui(app: &Application) {
     {
         let state = Rc::clone(&state);
         let sync_ui = Rc::clone(&sync_ui);
+        let window = window.clone();
         refresh_btn.connect_clicked(move |_| {
-            {
-                let mut st = state.borrow_mut();
-                st.dirty = false;
-                st.refresh_from_daemon();
+            let state_c = Rc::clone(&state);
+            let sync_c = Rc::clone(&sync_ui);
+            let do_refresh = move || {
+                {
+                    let mut st = state_c.borrow_mut();
+                    st.dirty = false;
+                    st.refresh_from_daemon();
+                }
+                sync_c();
+            };
+            if state.borrow().dirty {
+                confirm_discard_unsaved(&window, "Refreshing", do_refresh);
+            } else {
+                do_refresh();
             }
-            sync_ui();
         });
     }
     {
         let state = Rc::clone(&state);
         let sync_ui = Rc::clone(&sync_ui);
+        let subtitle_lbl = subtitle_lbl.clone();
+        let window = window.clone();
         reload_btn.connect_clicked(move |_| {
-            let _ = state.borrow().client.reload_config();
-            {
-                let mut st = state.borrow_mut();
-                st.dirty = false;
-                st.refresh_from_daemon();
+            let state_c = Rc::clone(&state);
+            let sync_c = Rc::clone(&sync_ui);
+            let sub_c = subtitle_lbl.clone();
+            let do_reload = move || {
+                let client = state_c.borrow().client.clone();
+                let reload_err = client.reload_config().err();
+                {
+                    let mut st = state_c.borrow_mut();
+                    st.dirty = false;
+                    st.refresh_from_daemon();
+                }
+                sync_c();
+                if let Some(err) = reload_err {
+                    sub_c.set_text(&format!("Reload failed: {err}"));
+                }
+            };
+            if state.borrow().dirty {
+                confirm_discard_unsaved(&window, "Reloading", do_reload);
+            } else {
+                do_reload();
             }
-            sync_ui();
         });
     }
 
@@ -1494,6 +1744,7 @@ fn build_ui(app: &Application) {
         let state = Rc::clone(&state);
         let sync_ui = Rc::clone(&sync_ui);
         let ratio_scale = ratio_scale.clone();
+        let subtitle_lbl = subtitle_lbl.clone();
         btn.connect_clicked(move |_| {
             let ratio = (ratio_scale.value() / 100.0) as f32;
             let mut st = state.borrow_mut();
@@ -1501,17 +1752,22 @@ fn build_ui(app: &Application) {
                 return;
             };
             let target = idx.to_string();
-            if let Ok((_, next_monitors)) =
-                split_monitor_in_list(&st.draft_monitors, &target, dir, ratio)
-            {
-                st.draft_monitors = next_monitors.clone();
-                let editing = st.editing_layout.clone();
-                if let Some(prof) = st.preset_profiles.get_mut(&editing) {
-                    prof.monitors = next_monitors;
+            let max_outputs = st.max_outputs;
+            match split_monitor_in_list(&st.draft_monitors, &target, dir, ratio, max_outputs) {
+                Ok((_, next_monitors)) => {
+                    st.draft_monitors = next_monitors.clone();
+                    let editing = st.editing_layout.clone();
+                    if let Some(prof) = st.preset_profiles.get_mut(&editing) {
+                        prof.monitors = next_monitors;
+                    }
+                    st.dirty = true;
+                    drop(st);
+                    sync_ui();
                 }
-                st.dirty = true;
-                drop(st);
-                sync_ui();
+                Err(err) => {
+                    drop(st);
+                    subtitle_lbl.set_text(&format!("Split failed: {err}"));
+                }
             }
         });
     }
@@ -1576,27 +1832,48 @@ fn build_ui(app: &Application) {
     {
         let state = Rc::clone(&state);
         let sync_ui = Rc::clone(&sync_ui);
+        let subtitle_lbl = subtitle_lbl.clone();
         btn_add_mon.connect_clicked(move |_| {
-            {
+            let cap_err = {
                 let mut st = state.borrow_mut();
-                let n = st.draft_monitors.len();
-                let mut mon = VirtualMonitorRect {
-                    name: format!("mon-{n}"),
-                    x: 0,
-                    y: 0,
-                    width: (st.phys_width / 2).max(64),
-                    height: st.phys_height.max(64),
-                    refresh_hz: 0,
-                };
-                clamp_to_physical(&mut mon, st.phys_width, st.phys_height);
-                st.draft_monitors.push(mon);
-                let editing = st.editing_layout.clone();
-                let mons = st.draft_monitors.clone();
-                if let Some(prof) = st.preset_profiles.get_mut(&editing) {
-                    prof.monitors = mons;
+                if st.draft_monitors.len() >= st.max_outputs {
+                    Some(format!(
+                        "Cannot add monitor: max_outputs ({}) reached.",
+                        st.max_outputs
+                    ))
+                } else {
+                    let n = st.draft_monitors.len();
+                    let mut suffix = n;
+                    let mon_name = loop {
+                        let candidate = format!("mon-{suffix}");
+                        if !st.draft_monitors.iter().any(|m| m.name == candidate) {
+                            break candidate;
+                        }
+                        suffix += 1;
+                    };
+                    let mut mon = VirtualMonitorRect {
+                        name: mon_name,
+                        x: 0,
+                        y: 0,
+                        width: (st.phys_width / 2).max(64),
+                        height: st.phys_height.max(64),
+                        refresh_hz: 0,
+                    };
+                    clamp_to_physical(&mut mon, st.phys_width, st.phys_height);
+                    st.draft_monitors.push(mon);
+                    let editing = st.editing_layout.clone();
+                    let mons = st.draft_monitors.clone();
+                    if let Some(prof) = st.preset_profiles.get_mut(&editing) {
+                        prof.monitors = mons;
+                    }
+                    st.selected_idx = Some(n);
+                    st.dirty = true;
+                    None
                 }
-                st.selected_idx = Some(n);
-                st.dirty = true;
+            };
+            if let Some(msg) = cap_err {
+                subtitle_lbl.set_text(&msg);
+                return;
             }
             sync_ui();
         });
@@ -1647,6 +1924,10 @@ fn build_ui(app: &Application) {
                     st.draft_monitors.clone(),
                 )
             };
+            if let Err(err) = validate_monitor_names(&monitors) {
+                subtitle_lbl.set_text(&err);
+                return;
+            }
             // Always persist user edits into $XDG_CONFIG_HOME/vmon/config.toml when non-root
             let write_path = if !systemd::is_root() {
                 VmonConfig::user_config_path().unwrap_or_else(|| read_path.clone())
@@ -1657,8 +1938,11 @@ fn build_ui(app: &Application) {
                 .or_else(|_| VmonConfig::from_file(&read_path));
             match base_cfg {
                 Ok(mut cfg) => {
-                    if old_name != new_name && old_name != cfg.default_layout {
+                    if old_name != new_name {
                         cfg.layouts.remove(&old_name);
+                        if cfg.default_layout == old_name {
+                            cfg.default_layout = new_name.clone();
+                        }
                     }
                     let saved_prof = LayoutProfile {
                         description: format!("{} monitors", monitors.len()),
@@ -1679,7 +1963,8 @@ fn build_ui(app: &Application) {
                     cfg.layout_order = order.clone();
                     match cfg.save_to_file(&write_path) {
                         Ok(()) => {
-                            let _ = state.borrow().client.reload_config();
+                            let client = state.borrow().client.clone();
+                            let _ = client.reload_config();
                             {
                                 let mut st = state.borrow_mut();
                                 st.config_path = write_path.clone();
@@ -1737,29 +2022,35 @@ fn build_ui(app: &Application) {
 
             let base_cfg = VmonConfig::from_file(&write_path)
                 .or_else(|_| VmonConfig::from_file(&read_path));
-            if let Ok(mut cfg) = base_cfg {
-                if cfg.layouts.contains_key(&target_name) {
-                    if target_name == cfg.default_layout {
-                        // Promote another remaining layout to default_layout if deleting the default
-                        if let Some(next_def) = cfg
-                            .ordered_layout_names()
-                            .into_iter()
-                            .find(|n| n != &target_name)
-                        {
-                            cfg.default_layout = next_def;
-                        } else {
-                            subtitle_lbl.set_text("Cannot delete the last remaining layout.");
-                            return;
-                        }
-                    }
-                    cfg.layouts.remove(&target_name);
-                    cfg.layout_order.retain(|n| n != &target_name);
-                    if let Err(e) = cfg.save_to_file(&write_path) {
-                        subtitle_lbl.set_text(&format!("Delete failed: {e}"));
+            let mut cfg = match base_cfg {
+                Ok(c) => c,
+                Err(e) => {
+                    subtitle_lbl.set_text(&format!("Delete failed: could not read config: {e}"));
+                    return;
+                }
+            };
+            if cfg.layouts.contains_key(&target_name) {
+                if target_name == cfg.default_layout {
+                    // Promote another remaining layout to default_layout if deleting the default
+                    if let Some(next_def) = cfg
+                        .ordered_layout_names()
+                        .into_iter()
+                        .find(|n| n != &target_name)
+                    {
+                        cfg.default_layout = next_def;
+                    } else {
+                        subtitle_lbl.set_text("Cannot delete the last remaining layout.");
                         return;
                     }
-                    let _ = state.borrow().client.reload_config();
                 }
+                cfg.layouts.remove(&target_name);
+                cfg.layout_order.retain(|n| n != &target_name);
+                if let Err(e) = cfg.save_to_file(&write_path) {
+                    subtitle_lbl.set_text(&format!("Delete failed: {e}"));
+                    return;
+                }
+                let client = state.borrow().client.clone();
+                let _ = client.reload_config();
             }
 
             {
@@ -1793,15 +2084,27 @@ fn build_ui(app: &Application) {
         let sync_ui = Rc::clone(&sync_ui);
         let subtitle_lbl = subtitle_lbl.clone();
         btn_apply_live.connect_clicked(move |_| {
-            let (layout_name, monitors) = {
+            let (client, layout_name, monitors, is_dirty, is_saved) = {
                 let st = state.borrow();
-                (st.editing_layout.clone(), st.draft_monitors.clone())
+                (
+                    st.client.clone(),
+                    st.editing_layout.clone(),
+                    st.draft_monitors.clone(),
+                    st.dirty,
+                    st.saved_profiles.contains_key(&st.editing_layout),
+                )
             };
-            let res = state
-                .borrow()
-                .client
-                .set_layout(&layout_name)
-                .or_else(|_| state.borrow().client.apply_custom(monitors.clone()));
+            if let Err(err) = validate_monitor_names(&monitors) {
+                subtitle_lbl.set_text(&err);
+                return;
+            }
+            let res = if is_dirty || !is_saved {
+                client.apply_custom(monitors.clone())
+            } else {
+                client
+                    .set_layout(&layout_name)
+                    .or_else(|_| client.apply_custom(monitors.clone()))
+            };
             match res {
                 Ok(_) => {
                     {
@@ -1816,44 +2119,83 @@ fn build_ui(app: &Application) {
         });
     }
 
-    // RAM-Only Test Mode Start / Stop buttons (detached via pkexec when non-root)
+    // RAM-Only Test Mode Start / Stop buttons (detached via /usr/bin/pkexec when non-root)
     {
         let state = Rc::clone(&state);
         let test_sub_lbl = test_sub_lbl.clone();
         btn_test_start.connect_clicked(move |_| {
             let cfg_path = state.borrow().config_path.clone();
-            let exe_dir = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                .unwrap_or_else(|| PathBuf::from("."));
-            let res = if systemd::is_root() {
-                systemd::start_ram_test(&exe_dir, &cfg_path)
-            } else {
-                let dir_str = exe_dir.to_string_lossy().to_string();
-                let cfg_str = cfg_path.to_string_lossy().to_string();
-                systemd::spawn_self_privileged_detached(&[
-                    "--privileged-test-start",
-                    &dir_str,
-                    &cfg_str,
-                ])
+            let (dir_str, cfg_str) = match resolve_privileged_paths(&cfg_path) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    test_sub_lbl.set_text(&format!("Failed to start test mode: {e}"));
+                    return;
+                }
             };
-            match res {
-                Ok(msg) => test_sub_lbl.set_text(&msg),
-                Err(e) => test_sub_lbl.set_text(&format!("Failed to start test mode: {e}")),
+            if systemd::is_root() {
+                match systemd::start_ram_test(Path::new(&dir_str), Path::new(&cfg_str)) {
+                    Ok(msg) => test_sub_lbl.set_text(&msg),
+                    Err(e) => test_sub_lbl.set_text(&format!("Failed to start test mode: {e}")),
+                }
+            } else {
+                test_sub_lbl.set_text("Waiting for authorization…");
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let res = systemd::spawn_self_privileged_detached(&[
+                        "--privileged-test-start",
+                        &dir_str,
+                        &cfg_str,
+                    ]);
+                    let _ = tx.send(res);
+                });
+                let lbl = test_sub_lbl.clone();
+                glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                    match rx.try_recv() {
+                        Ok(Ok(msg)) => {
+                            lbl.set_text(&msg);
+                            glib::ControlFlow::Break
+                        }
+                        Ok(Err(e)) => {
+                            lbl.set_text(&format!("Failed to start test mode: {e}"));
+                            glib::ControlFlow::Break
+                        }
+                        Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                        Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+                    }
+                });
             }
         });
     }
     {
         let test_sub_lbl = test_sub_lbl.clone();
         btn_test_stop.connect_clicked(move |_| {
-            let res = if systemd::is_root() {
-                systemd::stop_ram_test()
+            if systemd::is_root() {
+                match systemd::stop_ram_test() {
+                    Ok(msg) => test_sub_lbl.set_text(&msg),
+                    Err(e) => test_sub_lbl.set_text(&format!("Failed to stop test mode: {e}")),
+                }
             } else {
-                systemd::spawn_self_privileged_detached(&["--privileged-test-stop"])
-            };
-            match res {
-                Ok(msg) => test_sub_lbl.set_text(&msg),
-                Err(e) => test_sub_lbl.set_text(&format!("Failed to stop test mode: {e}")),
+                test_sub_lbl.set_text("Waiting for authorization…");
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let res = systemd::spawn_self_privileged_detached(&["--privileged-test-stop"]);
+                    let _ = tx.send(res);
+                });
+                let lbl = test_sub_lbl.clone();
+                glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+                    match rx.try_recv() {
+                        Ok(Ok(msg)) => {
+                            lbl.set_text(&msg);
+                            glib::ControlFlow::Break
+                        }
+                        Ok(Err(e)) => {
+                            lbl.set_text(&format!("Failed to stop test mode: {e}"));
+                            glib::ControlFlow::Break
+                        }
+                        Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                        Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+                    }
+                });
             }
         });
     }
@@ -1925,15 +2267,16 @@ fn build_ui(app: &Application) {
         let install_result_lbl = install_result_lbl.clone();
         btn_install_perm.connect_clicked(move |_| {
             let cfg_path = state.borrow().config_path.clone();
-            let exe_dir = std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                .unwrap_or_else(|| PathBuf::from("."));
+            let (dir_str, cfg_str) = match resolve_privileged_paths(&cfg_path) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    install_result_lbl.set_text(&format!("Install failed: {e}"));
+                    return;
+                }
+            };
             let res = if systemd::is_root() {
-                systemd::install_system_files(&exe_dir, Some(&cfg_path), true)
+                systemd::install_system_files(Path::new(&dir_str), Some(Path::new(&cfg_str)), true)
             } else {
-                let dir_str = exe_dir.to_string_lossy().to_string();
-                let cfg_str = cfg_path.to_string_lossy().to_string();
                 systemd::run_self_privileged(&["--privileged-install", &dir_str, &cfg_str])
             };
             match res {

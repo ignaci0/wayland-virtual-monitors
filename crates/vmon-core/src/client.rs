@@ -1,5 +1,8 @@
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const IPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 use anyhow::{bail, Context, Result};
 
@@ -54,6 +57,12 @@ impl VmonClient {
                 self.socket_path.display()
             )
         })?;
+        stream
+            .set_read_timeout(Some(IPC_TIMEOUT))
+            .context("set IPC read timeout")?;
+        stream
+            .set_write_timeout(Some(IPC_TIMEOUT))
+            .context("set IPC write timeout")?;
         write_message(&mut stream, req)?;
         read_message(&mut stream)
     }

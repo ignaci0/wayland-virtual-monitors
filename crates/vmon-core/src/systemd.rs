@@ -10,14 +10,18 @@
 //!   can re-invoke themselves via `pkexec` only for the privileged file-write step.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use zbus::blocking::Connection;
 use zbus::proxy::MethodFlags;
 use zbus::zvariant::OwnedObjectPath;
+
+use crate::config::VmonConfig;
 
 const SYSTEMD_DEST: &str = "org.freedesktop.systemd1";
 const SYSTEMD_PATH: &str = "/org/freedesktop/systemd1";
@@ -98,6 +102,81 @@ fn load_udev_rule_template_in(root: &Path) -> String {
     UDEV_RULE_SRC.to_string()
 }
 
+/// Replace any `KERNEL=="cardN"` placeholder in a udev rule template with the target card name
+/// (e.g. `"card0"` or `"card1"`).
+pub fn render_udev_rule_for_card(template: &str, card_name: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    for line in template.lines() {
+        if let Some(pos) = line.find("KERNEL==\"card") {
+            let after = &line[pos + "KERNEL==\"card".len()..];
+            if let Some(end_quote) = after.find('"') {
+                let prefix = &line[..pos];
+                let suffix = &after[end_quote + 1..];
+                out.push_str(prefix);
+                out.push_str("KERNEL==\"");
+                out.push_str(card_name);
+                out.push('"');
+                out.push_str(suffix);
+                out.push('\n');
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Determine the physical DRM card basename (e.g. `"card0"`, `"card1"`) from config or sysfs.
+/// Skips `hermes-kms` virtual DRM cards when `physical.card == "auto"`.
+pub fn detect_physical_card_name(config_path: Option<&Path>) -> Option<String> {
+    if let Some(path) = config_path {
+        if let Ok(cfg) = VmonConfig::from_file(path) {
+            let c = cfg.physical.card.trim();
+            if c != "auto" && !c.is_empty() {
+                let base = Path::new(c).file_name()?.to_str()?;
+                if base.starts_with("card") {
+                    return Some(base.to_string());
+                }
+            }
+        }
+    }
+    for idx in 0..16 {
+        let name = format!("card{idx}");
+        let drm_dir = Path::new("/sys/class/drm").join(&name);
+        if !drm_dir.exists() {
+            continue;
+        }
+        // Skip hermes-kms virtual cards by checking driver/device name in sysfs.
+        let driver_link = drm_dir.join("device/driver");
+        if let Ok(target) = fs::read_link(&driver_link) {
+            if target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.contains("hermes"))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+        }
+        // Prefer the first non-virtual card with at least one connected connector.
+        if let Ok(entries) = fs::read_dir(&drm_dir) {
+            let prefix = format!("{name}-");
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                if fname.to_string_lossy().starts_with(&prefix) {
+                    if let Ok(status) = fs::read_to_string(entry.path().join("status")) {
+                        if status.trim() == "connected" {
+                            return Some(name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn is_usr_packaged_in(root: &Path) -> bool {
     root_path(root, SYSTEM_BIN_DIR).join("vmon-presenter").exists()
         && root_path(root, SYSTEM_PRESENTER_UNIT_PATH).exists()
@@ -173,13 +252,13 @@ pub fn is_root() -> bool {
 pub fn query_presenter_service() -> Result<ServiceState> {
     let conn = Connection::system().context("connect to system D-Bus")?;
     for unit in [PROD_UNIT, TEST_UNIT] {
-        if let Ok(state) = query_unit(&conn, unit) {
+        if let Ok(state) = query_unit_with_conn(&conn, unit) {
             if state.active_state == "active" || state.active_state == "activating" {
                 return Ok(state);
             }
         }
     }
-    if let Ok(state) = query_unit(&conn, PROD_UNIT) {
+    if let Ok(state) = query_unit_with_conn(&conn, PROD_UNIT) {
         return Ok(state);
     }
     Ok(ServiceState {
@@ -191,8 +270,18 @@ pub fn query_presenter_service() -> Result<ServiceState> {
     })
 }
 
+/// Query the live systemd state for a specific unit name.
+pub fn query_unit(unit_name: &str) -> Result<ServiceState> {
+    let conn = Connection::system().context("connect to system D-Bus")?;
+    query_unit_with_conn(&conn, unit_name)
+}
+
 pub fn get_unit_file_state(unit_name: &str) -> Result<String> {
     let conn = Connection::system().context("connect to system D-Bus")?;
+    get_unit_file_state_with_conn(&conn, unit_name)
+}
+
+fn get_unit_file_state_with_conn(conn: &Connection, unit_name: &str) -> Result<String> {
     let reply = conn
         .call_method(
             Some(SYSTEMD_DEST),
@@ -206,7 +295,7 @@ pub fn get_unit_file_state(unit_name: &str) -> Result<String> {
     Ok(state)
 }
 
-fn query_unit(conn: &Connection, unit_name: &str) -> Result<ServiceState> {
+fn query_unit_with_conn(conn: &Connection, unit_name: &str) -> Result<ServiceState> {
     let reply = conn
         .call_method(
             Some(SYSTEMD_DEST),
@@ -238,7 +327,8 @@ fn query_unit(conn: &Connection, unit_name: &str) -> Result<ServiceState> {
     let sub_val: zbus::zvariant::OwnedValue = sub_reply.body().deserialize()?;
     let sub_state: String = sub_val.try_into()?;
 
-    let unit_file_state = get_unit_file_state(unit_name).unwrap_or_else(|_| "transient".to_string());
+    let unit_file_state =
+        get_unit_file_state_with_conn(conn, unit_name).unwrap_or_else(|_| "transient".to_string());
 
     Ok(ServiceState {
         unit_name: unit_name.to_string(),
@@ -248,8 +338,50 @@ fn query_unit(conn: &Connection, unit_name: &str) -> Result<ServiceState> {
     })
 }
 
+/// Poll `unit_name` until its `ActiveState` matches one of `desired_states` or `timeout` elapses.
+pub fn wait_for_unit_state(
+    unit_name: &str,
+    desired_states: &[&str],
+    timeout: Duration,
+) -> Result<ServiceState> {
+    let conn = Connection::system().context("connect to system D-Bus")?;
+    let deadline = Instant::now() + timeout;
+    let mut last_state;
+    loop {
+        match query_unit_with_conn(&conn, unit_name) {
+            Ok(state) => {
+                if desired_states.contains(&state.active_state.as_str()) {
+                    return Ok(state);
+                }
+                last_state = state.active_state;
+            }
+            Err(_) if desired_states.contains(&"inactive") => {
+                return Ok(ServiceState {
+                    unit_name: unit_name.to_string(),
+                    active_state: "inactive".to_string(),
+                    sub_state: "dead".to_string(),
+                    unit_file_state: "not-loaded".to_string(),
+                });
+            }
+            Err(e) => {
+                last_state = format!("error: {e}");
+            }
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "timed out waiting for {unit_name} to reach {:?} (last state: {last_state})",
+                desired_states
+            );
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
 /// Call StartUnit / StopUnit / RestartUnit on systemd over D-Bus with Polkit
 /// interactive authorization enabled (prompts for password only when required).
+///
+/// NOTE: This method is asynchronous — it returns as soon as systemd queues the job.
+/// Callers that depend on the unit having settled should call `wait_for_unit_state`.
 pub fn control_unit(unit_name: &str, action: &str) -> Result<String> {
     let conn = Connection::system().context("connect to system D-Bus")?;
     let method = match action {
@@ -331,13 +463,14 @@ fn install_system_files_in(
         fs::create_dir_all(&bin_dir).context("create /usr/local/bin")?;
         for bin_name in ["vmon-presenter", "vmonctl", "vmon-gui"] {
             let src = bin_source_dir.join(bin_name);
-            if src.exists() {
-                let dst = bin_dir.join(bin_name);
-                if src != dst {
-                    fs::copy(&src, &dst)
-                        .with_context(|| format!("copy {} -> {}", src.display(), dst.display()))?;
-                    fs::set_permissions(&dst, fs::Permissions::from_mode(0o755))?;
-                }
+            if !src.exists() {
+                bail!("required binary not found: {}", src.display());
+            }
+            let dst = bin_dir.join(bin_name);
+            if src != dst {
+                fs::copy(&src, &dst)
+                    .with_context(|| format!("copy {} -> {}", src.display(), dst.display()))?;
+                fs::set_permissions(&dst, fs::Permissions::from_mode(0o755))?;
             }
         }
 
@@ -380,7 +513,10 @@ fn install_system_files_in(
         fs::create_dir_all(parent).context("create /etc/vmon")?;
     }
     if let Some(src_cfg) = source_config {
-        if src_cfg.exists() && src_cfg != sys_cfg {
+        if !src_cfg.exists() {
+            bail!("source config file not found: {}", src_cfg.display());
+        }
+        if src_cfg != sys_cfg {
             fs::copy(src_cfg, &sys_cfg)
                 .with_context(|| format!("copy {} -> {}", src_cfg.display(), sys_cfg.display()))?;
         }
@@ -395,7 +531,12 @@ fn install_system_files_in(
         fs::create_dir_all(parent).context("create /etc/udev/rules.d")?;
     }
     let _ = fs::remove_file(root_path(root, &format!("{UDEV_RULE_PATH}.disabled")));
-    let udev_content = load_udev_rule_template_in(root);
+    let mut udev_content = load_udev_rule_template_in(root);
+    if root == Path::new("/") {
+        if let Some(card_name) = detect_physical_card_name(Some(&sys_cfg)) {
+            udev_content = render_udev_rule_for_card(&udev_content, &card_name);
+        }
+    }
     fs::write(&udev_rule, udev_content).context("write 99-vmon-seat.rules")?;
     fs::set_permissions(&udev_rule, fs::Permissions::from_mode(0o644))?;
 
@@ -548,60 +689,94 @@ pub fn start_ram_test(bin_source_dir: &Path, config_path: &Path) -> Result<Strin
             if let Some(repo_root) = bin_source_dir.parent().and_then(|p| p.parent()) {
                 let ko = repo_root.join("third_party/Hermes-KMS/kernel/hermes-kms/hermes_kms.ko");
                 if ko.exists() {
-                    let _ = Command::new("/usr/sbin/insmod")
+                    let ins_status = Command::new("/usr/sbin/insmod")
                         .arg(&ko)
                         .args(["devices=0", "session_devices=0"])
-                        .status();
+                        .status()
+                        .context("run insmod for hermes_kms")?;
+                    if !ins_status.success() {
+                        bail!("failed to load hermes_kms via insmod ({})", ko.display());
+                    }
                 }
             }
         }
+        if !Path::new("/sys/module/hermes_kms").exists() {
+            bail!("hermes_kms kernel module is not loaded and could not be loaded automatically");
+        }
     }
     if !Path::new("/sys/kernel/config/hermes-kms").exists() {
-        let _ = Command::new("/usr/bin/mount")
+        let mount_status = Command::new("/usr/bin/mount")
             .args(["-t", "configfs", "none", "/sys/kernel/config"])
-            .status();
+            .status()
+            .context("mount configfs")?;
+        if !mount_status.success() && !Path::new("/sys/kernel/config/hermes-kms").exists() {
+            bail!("failed to mount configfs at /sys/kernel/config");
+        }
     }
 
     // 2. Write RAM-only udev rule in /run/udev/rules.d/ from the installed template
     if let Some(parent) = Path::new(RAM_UDEV_RULE_PATH).parent() {
         fs::create_dir_all(parent).context("create /run/udev/rules.d")?;
     }
-    let udev_content = load_udev_rule_template();
+    let mut udev_content = load_udev_rule_template();
+    if let Some(card_name) = detect_physical_card_name(Some(config_path)) {
+        udev_content = render_udev_rule_for_card(&udev_content, &card_name);
+    }
     fs::write(RAM_UDEV_RULE_PATH, udev_content).context("write RAM udev rule")?;
-    let _ = Command::new("/usr/bin/udevadm")
+    let reload_status = Command::new("/usr/bin/udevadm")
         .args(["control", "--reload-rules"])
-        .status();
-    let _ = Command::new("/usr/bin/udevadm")
+        .status()
+        .context("run udevadm control --reload-rules")?;
+    if !reload_status.success() {
+        bail!("udevadm control --reload-rules failed with status {reload_status}");
+    }
+    let trigger_status = Command::new("/usr/bin/udevadm")
         .args(["trigger", "--subsystem-match=drm"])
-        .status();
+        .status()
+        .context("run udevadm trigger")?;
+    if !trigger_status.success() {
+        bail!("udevadm trigger --subsystem-match=drm failed with status {trigger_status}");
+    }
     let _ = Command::new("/usr/bin/udevadm").arg("settle").status();
 
     // 3. Stop display-manager & kmscon consoles to release DRM master on physical card.
-    let _ = control_unit("display-manager.service", "stop");
+    control_unit("display-manager.service", "stop")
+        .context("stop display-manager.service before starting RAM test")?;
     let _ = Command::new("/usr/bin/systemctl")
         .args(["stop", "kmsconvt@*.service"])
         .status();
-    std::thread::sleep(std::time::Duration::from_secs(1));
+    wait_for_unit_state(
+        "display-manager.service",
+        &["inactive", "failed"],
+        Duration::from_secs(10),
+    )
+    .context("waiting for display-manager.service to stop")?;
 
     // 4. Start transient vmon-presenter-test.service
     let _ = control_unit(TEST_UNIT, "stop");
     let _ = Command::new("/usr/bin/systemctl")
         .args(["reset-failed", TEST_UNIT])
         .status();
-    let run_status = Command::new("/usr/bin/systemd-run")
+    let mut run_cmd = Command::new("/usr/bin/systemd-run");
+    run_cmd
         .arg(format!("--unit={TEST_UNIT}"))
         .arg("--description=vmon-presenter RAM test")
-        .args(["-p", "Restart=on-failure", "-p", "RestartSec=1"])
+        .args(["-p", "Restart=on-failure", "-p", "RestartSec=1"]);
+    if Path::new(FALLBACK_UNIT_PATH).exists() || Path::new(SYSTEM_FALLBACK_UNIT_PATH).exists() {
+        run_cmd.args(["-p", "OnFailure=vmon-fallback.service"]);
+    }
+    let run_status = run_cmd
         .arg(&presenter_bin)
         .arg("--config")
         .arg(config_path)
         .status()
         .context("launch vmon-presenter-test.service")?;
 
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    let active = query_presenter_service()
-        .map(|s| s.unit_name == TEST_UNIT && s.active_state == "active")
-        .unwrap_or(false);
+    let active = if run_status.success() {
+        wait_for_unit_state(TEST_UNIT, &["active"], Duration::from_secs(10)).is_ok()
+    } else {
+        false
+    };
 
     if !run_status.success() || !active {
         // Automatic rollback to native display
@@ -612,12 +787,16 @@ pub fn start_ram_test(bin_source_dir: &Path, config_path: &Path) -> Result<Strin
         let _ = Command::new("/usr/bin/udevadm")
             .args(["trigger", "--subsystem-match=drm"])
             .status();
-        let _ = control_unit("display-manager.service", "start");
+        let rollback_err = control_unit("display-manager.service", "start").err();
+        if let Some(err) = rollback_err {
+            bail!("vmon-presenter-test.service failed to start, and restarting display-manager.service also failed: {err:#}");
+        }
         bail!("vmon-presenter-test.service failed to start; rolled back to native display");
     }
 
     // 5. Restart display-manager onto the virtual monitors
-    let _ = control_unit("display-manager.service", "start");
+    control_unit("display-manager.service", "start")
+        .context("start display-manager.service after starting RAM test")?;
     Ok("RAM-only test mode started.".to_string())
 }
 
@@ -634,26 +813,82 @@ pub fn stop_ram_test() -> Result<String> {
         libc::signal(libc::SIGTERM, libc::SIG_IGN);
     }
 
-    let _ = control_unit("display-manager.service", "stop");
-    let _ = control_unit(TEST_UNIT, "stop");
-    let _ = fs::remove_file(RAM_UDEV_RULE_PATH);
-    let _ = Command::new("/usr/bin/udevadm")
-        .args(["control", "--reload-rules"])
-        .status();
-    let _ = Command::new("/usr/bin/udevadm")
-        .args(["trigger", "--subsystem-match=drm"])
-        .status();
+    let mut first_err: Option<anyhow::Error> = None;
+    let mut record = |res: Result<()>| {
+        if let Err(err) = res {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    };
+
+    record(
+        control_unit("display-manager.service", "stop")
+            .map(|_| ())
+            .context("stop display-manager.service"),
+    );
+    let _ = wait_for_unit_state(
+        "display-manager.service",
+        &["inactive", "failed"],
+        Duration::from_secs(10),
+    );
+    record(
+        control_unit(TEST_UNIT, "stop")
+            .map(|_| ())
+            .context("stop vmon-presenter-test.service"),
+    );
+    match fs::remove_file(RAM_UDEV_RULE_PATH) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => record(Err(anyhow::Error::from(e).context("remove RAM udev rule"))),
+    }
+    record(
+        Command::new("/usr/bin/udevadm")
+            .args(["control", "--reload-rules"])
+            .status()
+            .context("udevadm control --reload-rules")
+            .and_then(|s| {
+                if s.success() {
+                    Ok(())
+                } else {
+                    bail!("udevadm control --reload-rules exited with {s}")
+                }
+            }),
+    );
+    record(
+        Command::new("/usr/bin/udevadm")
+            .args(["trigger", "--subsystem-match=drm"])
+            .status()
+            .context("udevadm trigger --subsystem-match=drm")
+            .and_then(|s| {
+                if s.success() {
+                    Ok(())
+                } else {
+                    bail!("udevadm trigger --subsystem-match=drm exited with {s}")
+                }
+            }),
+    );
     let _ = Command::new("/usr/bin/udevadm").arg("settle").status();
-    let _ = control_unit("display-manager.service", "start");
+    record(
+        control_unit("display-manager.service", "start")
+            .map(|_| ())
+            .context("start display-manager.service"),
+    );
+
+    if let Some(err) = first_err {
+        return Err(err);
+    }
     Ok("Stopped RAM-only test mode and restored native display.".to_string())
 }
 
-/// Spawn the current executable via `pkexec systemd-run --no-block --collect` so it runs
-/// inside `system.slice` (outside the user's graphical session cgroup) and survives
-/// `display-manager.service` stopping and restarting.
+/// Spawn the current executable via `/usr/bin/pkexec /usr/bin/systemd-run --no-block --collect`
+/// so the resulting transient job runs inside `system.slice` (outside the user's graphical
+/// session cgroup) and survives `display-manager.service` stopping and restarting.
+/// Waits for `pkexec` + `systemd-run --no-block` to exit so Polkit cancellation or launch
+/// errors are reported instead of silently swallowed.
 pub fn spawn_self_privileged_detached(args: &[&str]) -> Result<String> {
     let exe: PathBuf = std::env::current_exe().context("resolve current executable path")?;
-    Command::new("pkexec")
+    let output = Command::new("/usr/bin/pkexec")
         .args([
             "/usr/bin/systemd-run",
             "--no-block",
@@ -662,21 +897,30 @@ pub fn spawn_self_privileged_detached(args: &[&str]) -> Result<String> {
         ])
         .arg(&exe)
         .args(args)
-        .spawn()
-        .context("failed to launch pkexec systemd-run for privilege escalation")?;
-    Ok("Privilege prompt opened; switching display manager in system.slice…".to_string())
+        .output()
+        .context("failed to launch /usr/bin/pkexec systemd-run for privilege escalation")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        bail!(
+            "privileged switch failed: {} {}",
+            stderr.trim(),
+            stdout.trim()
+        );
+    }
+    Ok("Switching display manager in system.slice…".to_string())
 }
 
-/// Invoke the current executable via `pkexec` ONLY when not already root, passing `args`.
+/// Invoke the current executable via `/usr/bin/pkexec` ONLY when not already root, passing `args`.
 /// Used exclusively for privileged `/etc` and `/usr/local` file writes; systemd actions use
 /// pure D-Bus with Polkit interactive authorization directly.
 pub fn run_self_privileged(args: &[&str]) -> Result<String> {
     let exe: PathBuf = std::env::current_exe().context("resolve current executable path")?;
-    let output = Command::new("pkexec")
+    let output = Command::new("/usr/bin/pkexec")
         .arg(&exe)
         .args(args)
         .output()
-        .context("failed to invoke pkexec for privilege escalation")?;
+        .context("failed to invoke /usr/bin/pkexec for privilege escalation")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -828,6 +1072,33 @@ mod tests {
         uninstall_system_files_in(&root);
         assert!(!root_path(&root, PRESENTER_UNIT_PATH).exists());
         assert!(!root_path(&root, UDEV_RULE_PATH).exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renders_udev_rule_for_detected_card() {
+        let tpl = "SUBSYSTEM==\"drm\", KERNEL==\"card1\", ENV{DEVTYPE}==\"drm_minor\", TAG-=\"seat\"\n";
+        assert_eq!(
+            render_udev_rule_for_card(tpl, "card0"),
+            "SUBSYSTEM==\"drm\", KERNEL==\"card0\", ENV{DEVTYPE}==\"drm_minor\", TAG-=\"seat\"\n"
+        );
+    }
+
+    #[test]
+    fn install_rejects_missing_binary_and_missing_source_config() {
+        let root = make_sandbox("missing");
+        let empty_bin = root.join("empty-bin");
+        fs::create_dir_all(&empty_bin).unwrap();
+        let err = install_system_files_in(&root, &empty_bin, None).unwrap_err();
+        assert!(err.to_string().contains("required binary not found"), "got: {err}");
+
+        for b in ["vmon-presenter", "vmonctl", "vmon-gui"] {
+            fs::write(empty_bin.join(b), "bin").unwrap();
+        }
+        let missing_cfg = root.join("nope.toml");
+        let err = install_system_files_in(&root, &empty_bin, Some(&missing_cfg)).unwrap_err();
+        assert!(err.to_string().contains("source config file not found"), "got: {err}");
 
         let _ = fs::remove_dir_all(&root);
     }
