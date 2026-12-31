@@ -3,9 +3,10 @@
 # Excludes the physical display's primary KMS node from seat0 so vmon-presenter can
 # hold DRM master exclusively without conflicting with GDM / GNOME / KDE / Sway / Hyprland.
 #
-# NOTE: `KERNEL=="card1"` below is a placeholder replaced automatically with the detected
-# physical DRM card by `vmonctl`/`vmon-gui` install & test-start, `make install-services`,
-# and `scripts/test-live-ram.sh`.
+# NOTE: `KERNEL=="card1"` below is a placeholder replaced automatically with one line per
+# detected physical DRM card by `vmonctl`/`vmon-gui` install & test-start,
+# `make install-services`, and `scripts/test-live-ram.sh`. Only cards referenced by
+# `[[displays]]` are isolated; unreferenced GPUs remain native on `seat0`.
 #
 # Render nodes (/dev/dri/renderD*) are NOT touched, so Vulkan/OpenGL/compute offload
 # continues to work normally alongside the Hermes-KMS virtual display card.

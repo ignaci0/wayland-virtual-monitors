@@ -8,8 +8,8 @@ use anyhow::{bail, Context, Result};
 
 use crate::config::{VirtualMonitorRect, DEFAULT_SOCKET_PATH};
 use crate::ipc::{
-    read_message, write_message, IpcRequest, IpcResponse, LayoutSummary, OutputStatus,
-    SplitDirection,
+    read_message, write_message, DisplayStatus, IpcRequest, IpcResponse, LayoutSummary,
+    OutputStatus, SplitDirection,
 };
 
 #[derive(Debug, Clone)]
@@ -25,6 +25,7 @@ pub struct DaemonStatus {
     pub presents_total: u64,
     pub max_outputs: u32,
     pub outputs: Vec<OutputStatus>,
+    pub displays: Vec<DisplayStatus>,
 }
 
 /// Pure-Rust in-process IPC client shared by `vmonctl` and `vmon-gui`.
@@ -82,70 +83,96 @@ impl VmonClient {
                 presents_total,
                 max_outputs,
                 outputs,
-            } => Ok(DaemonStatus {
-                physical_card,
-                physical_connector,
-                physical_width,
-                physical_height,
-                physical_refresh_hz,
-                active_layout,
-                hermes_card,
-                hermes_render_node,
-                presents_total,
-                max_outputs,
-                outputs,
-            }),
+                mut displays,
+            } => {
+                if displays.is_empty() && !physical_connector.is_empty() {
+                    displays.push(DisplayStatus {
+                        id: physical_connector.clone(),
+                        physical_card: physical_card.clone(),
+                        physical_connector: physical_connector.clone(),
+                        physical_width,
+                        physical_height,
+                        physical_refresh_hz,
+                        active_layout: active_layout.clone(),
+                        hermes_card: hermes_card.clone(),
+                        hermes_render_node: hermes_render_node.clone(),
+                        presents_total,
+                        max_outputs,
+                        passthrough: outputs.len() == 1 && active_layout == "fullscreen",
+                        cpu_fallback_active: false,
+                        outputs: outputs.clone(),
+                    });
+                }
+                Ok(DaemonStatus {
+                    physical_card,
+                    physical_connector,
+                    physical_width,
+                    physical_height,
+                    physical_refresh_hz,
+                    active_layout,
+                    hermes_card,
+                    hermes_render_node,
+                    presents_total,
+                    max_outputs,
+                    outputs,
+                    displays,
+                })
+            }
             IpcResponse::Error { message } => bail!("{message}"),
             other => bail!("unexpected IPC response: {other:?}"),
         }
     }
 
-    pub fn list_layouts(&self) -> Result<(String, Vec<LayoutSummary>)> {
-        match self.send(&IpcRequest::ListLayouts)? {
+    pub fn list_layouts_for(&self, display: Option<&str>) -> Result<(String, Vec<LayoutSummary>)> {
+        match self.send(&IpcRequest::ListLayouts {
+            display: display.map(str::to_string),
+        })? {
             IpcResponse::Layouts {
                 active_layout,
                 layouts,
+                ..
             } => Ok((active_layout, layouts)),
             IpcResponse::Error { message } => bail!("{message}"),
             other => bail!("unexpected IPC response: {other:?}"),
         }
     }
 
-    pub fn set_layout(&self, name: impl Into<String>) -> Result<String> {
-        self.expect_ok(&IpcRequest::SetLayout { name: name.into() })
-    }
-
-    pub fn apply_custom(&self, monitors: Vec<VirtualMonitorRect>) -> Result<String> {
-        self.expect_ok(&IpcRequest::ApplyCustom {
-            monitors,
-            name: None,
+    pub fn set_layout_for(&self, name: impl Into<String>, display: Option<&str>) -> Result<String> {
+        self.expect_ok(&IpcRequest::SetLayout {
+            name: name.into(),
+            display: display.map(str::to_string),
         })
     }
 
-    pub fn apply_named_custom(
+    pub fn apply_custom_for(
         &self,
-        name: impl Into<String>,
         monitors: Vec<VirtualMonitorRect>,
+        name: Option<&str>,
+        display: Option<&str>,
     ) -> Result<String> {
-        let trimmed = name.into().trim().to_string();
-        let name = if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        };
-        self.expect_ok(&IpcRequest::ApplyCustom { monitors, name })
+        let name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        self.expect_ok(&IpcRequest::ApplyCustom {
+            monitors,
+            name,
+            display: display.map(str::to_string),
+        })
     }
 
-    pub fn split_monitor(
+    pub fn split_monitor_for(
         &self,
         target: impl Into<String>,
         direction: SplitDirection,
         ratio: Option<f32>,
+        display: Option<&str>,
     ) -> Result<String> {
         self.expect_ok(&IpcRequest::SplitMonitor {
             target: target.into(),
             direction,
             ratio,
+            display: display.map(str::to_string),
         })
     }
 

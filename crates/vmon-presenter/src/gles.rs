@@ -1,8 +1,13 @@
-//! Minimal dynamic EGL + OpenGL ES 2.0 compositor for zero-copy DMA-BUF presentation.
+//! Minimal dynamic EGL + OpenGL ES 2.0 compositor for zero-copy DMA-BUF presentation,
+//! with multi-plane DMA-BUF import and a read-only linear system-RAM copy fallback for
+//! mixed-vendor multi-GPU laptops (e.g. Intel/AMD iGPU + NVIDIA dGPU).
 //! Loads `libEGL.so.1` and `libGLESv2.so.2` at runtime (no C GLES headers needed).
 
+use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -44,19 +49,90 @@ const EGL_NATIVE_VISUAL_ID: EGLint = 0x302E;
 const EGL_CONTEXT_CLIENT_VERSION: EGLint = 0x3098;
 const EGL_OPENGL_ES_API: EGLenum = 0x30A0;
 const EGL_PLATFORM_GBM_KHR: EGLenum = 0x31D7;
-const DRM_FORMAT_XRGB8888: EGLint = 0x34325258;
-const DRM_FORMAT_XRGB2101010: EGLint = 0x30335258;
+
+const DRM_FORMAT_XRGB8888: u32 = 0x34325258;
+const DRM_FORMAT_ARGB8888: u32 = 0x34325241;
+const DRM_FORMAT_XBGR8888: u32 = 0x34324258;
+const DRM_FORMAT_ABGR8888: u32 = 0x34324241;
+const DRM_FORMAT_XRGB2101010: u32 = 0x30335258;
+const DRM_FORMAT_ARGB2101010: u32 = 0x30335241;
+const DRM_FORMAT_XBGR2101010: u32 = 0x30334258;
+const DRM_FORMAT_ABGR2101010: u32 = 0x30334241;
 
 const EGL_LINUX_DMA_BUF_EXT: EGLenum = 0x3270;
 const EGL_WIDTH: EGLint = 0x3057;
 const EGL_HEIGHT: EGLint = 0x3056;
 const EGL_LINUX_DRM_FOURCC_EXT: EGLint = 0x3271;
+
 const EGL_DMA_BUF_PLANE0_FD_EXT: EGLint = 0x3272;
 const EGL_DMA_BUF_PLANE0_OFFSET_EXT: EGLint = 0x3273;
 const EGL_DMA_BUF_PLANE0_PITCH_EXT: EGLint = 0x3274;
 const EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT: EGLint = 0x3443;
 const EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT: EGLint = 0x3444;
+
+const EGL_DMA_BUF_PLANE1_FD_EXT: EGLint = 0x3275;
+const EGL_DMA_BUF_PLANE1_OFFSET_EXT: EGLint = 0x3276;
+const EGL_DMA_BUF_PLANE1_PITCH_EXT: EGLint = 0x3277;
+const EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT: EGLint = 0x3445;
+const EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT: EGLint = 0x3446;
+
+const EGL_DMA_BUF_PLANE2_FD_EXT: EGLint = 0x3278;
+const EGL_DMA_BUF_PLANE2_OFFSET_EXT: EGLint = 0x3279;
+const EGL_DMA_BUF_PLANE2_PITCH_EXT: EGLint = 0x327A;
+const EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT: EGLint = 0x3447;
+const EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT: EGLint = 0x3448;
+
+const EGL_DMA_BUF_PLANE3_FD_EXT: EGLint = 0x3440;
+const EGL_DMA_BUF_PLANE3_OFFSET_EXT: EGLint = 0x3441;
+const EGL_DMA_BUF_PLANE3_PITCH_EXT: EGLint = 0x3442;
+const EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT: EGLint = 0x3449;
+const EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT: EGLint = 0x344A;
+
+const PLANE_ATTRS: [(EGLint, EGLint, EGLint, EGLint, EGLint); 4] = [
+    (
+        EGL_DMA_BUF_PLANE0_FD_EXT,
+        EGL_DMA_BUF_PLANE0_OFFSET_EXT,
+        EGL_DMA_BUF_PLANE0_PITCH_EXT,
+        EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
+        EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
+    ),
+    (
+        EGL_DMA_BUF_PLANE1_FD_EXT,
+        EGL_DMA_BUF_PLANE1_OFFSET_EXT,
+        EGL_DMA_BUF_PLANE1_PITCH_EXT,
+        EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT,
+        EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT,
+    ),
+    (
+        EGL_DMA_BUF_PLANE2_FD_EXT,
+        EGL_DMA_BUF_PLANE2_OFFSET_EXT,
+        EGL_DMA_BUF_PLANE2_PITCH_EXT,
+        EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT,
+        EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT,
+    ),
+    (
+        EGL_DMA_BUF_PLANE3_FD_EXT,
+        EGL_DMA_BUF_PLANE3_OFFSET_EXT,
+        EGL_DMA_BUF_PLANE3_PITCH_EXT,
+        EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT,
+        EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT,
+    ),
+];
+
+const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
+// Linux `DMA_BUF_IOCTL_SYNC` (`<linux/dma-buf.h>`)
+#[repr(C)]
+struct DmaBufSync {
+    flags: u64,
+}
+const DMA_BUF_SYNC_READ: u64 = 1 << 0;
+const DMA_BUF_SYNC_START: u64 = 0 << 2;
+const DMA_BUF_SYNC_END: u64 = 1 << 2;
+// _IOW('b', 0, struct dma_buf_sync)
+const DMA_BUF_IOCTL_SYNC: libc::c_ulong =
+    (1u64 << 30) | ((b'b' as u64) << 8) | ((std::mem::size_of::<DmaBufSync>() as u64) << 16);
 
 const GL_VERTEX_SHADER: GLenum = 0x8B31;
 const GL_FRAGMENT_SHADER: GLenum = 0x8B30;
@@ -72,6 +148,9 @@ const GL_TEXTURE_WRAP_T: GLenum = 0x2803;
 const GL_LINEAR: GLint = 0x2601;
 const GL_CLAMP_TO_EDGE: GLint = 0x812F;
 const GL_FLOAT: GLenum = 0x1406;
+const GL_UNSIGNED_BYTE: GLenum = 0x1401;
+const GL_RGBA: GLenum = 0x1908;
+const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
 const GL_TRIANGLE_STRIP: GLenum = 0x0005;
 const GL_BLEND: GLenum = 0x0BE2;
 const GL_SRC_ALPHA: GLenum = 0x0302;
@@ -79,6 +158,7 @@ const GL_ONE_MINUS_SRC_ALPHA: GLenum = 0x0303;
 
 type FnEglGetProcAddress = unsafe extern "C" fn(*const c_char) -> *const c_void;
 type FnEglGetError = unsafe extern "C" fn() -> EGLint;
+type FnEglGetCurrentContext = unsafe extern "C" fn() -> EGLContext;
 type FnEglGetPlatformDisplayExt =
     unsafe extern "C" fn(EGLenum, *mut c_void, *const EGLint) -> EGLDisplay;
 type FnEglInitialize = unsafe extern "C" fn(EGLDisplay, *mut EGLint, *mut EGLint) -> EGLBoolean;
@@ -131,6 +211,18 @@ type FnGlDeleteTextures = unsafe extern "C" fn(GLsizei, *const GLuint);
 type FnGlActiveTexture = unsafe extern "C" fn(GLenum);
 type FnGlBindTexture = unsafe extern "C" fn(GLenum, GLuint);
 type FnGlTexParameteri = unsafe extern "C" fn(GLenum, GLenum, GLint);
+type FnGlPixelStorei = unsafe extern "C" fn(GLenum, GLint);
+type FnGlTexImage2D = unsafe extern "C" fn(
+    GLenum,
+    GLint,
+    GLint,
+    GLsizei,
+    GLsizei,
+    GLint,
+    GLenum,
+    GLenum,
+    *const c_void,
+);
 type FnGlEnableVertexAttribArray = unsafe extern "C" fn(c_uint);
 type FnGlVertexAttribPointer =
     unsafe extern "C" fn(c_uint, GLint, GLenum, u8, GLsizei, *const c_void);
@@ -154,6 +246,7 @@ pub struct GlesCompositor {
     phys_w: u32,
     phys_h: u32,
 
+    egl_get_current_context: FnEglGetCurrentContext,
     egl_make_current: FnEglMakeCurrent,
     egl_swap_buffers: FnEglSwapBuffers,
     egl_create_image_khr: FnEglCreateImageKhr,
@@ -173,6 +266,8 @@ pub struct GlesCompositor {
     gl_active_texture: FnGlActiveTexture,
     gl_bind_texture: FnGlBindTexture,
     gl_tex_parameteri: FnGlTexParameteri,
+    gl_pixel_storei: FnGlPixelStorei,
+    gl_tex_image_2d: FnGlTexImage2D,
     gl_enable_vertex_attrib_array: FnGlEnableVertexAttribArray,
     gl_vertex_attrib_pointer: FnGlVertexAttribPointer,
     gl_draw_arrays: FnGlDrawArrays,
@@ -181,8 +276,12 @@ pub struct GlesCompositor {
     gl_blend_func: FnGlBlendFunc,
     gl_finish: FnGlFinish,
     gl_egl_image_target_tex: FnGlEglImageTargetTexture2dOes,
+
     pending_textures: Vec<GLuint>,
     pending_images: Vec<EGLImageKHR>,
+    logged_import_failures: HashSet<(u32, u64)>,
+    cpu_fallback_scratch: Vec<u8>,
+    cpu_fallback_active: Arc<AtomicBool>,
 }
 
 impl GlesCompositor {
@@ -194,12 +293,15 @@ impl GlesCompositor {
         phys_w: u32,
         phys_h: u32,
         ten_bit: bool,
+        cpu_fallback_active: Arc<AtomicBool>,
     ) -> Result<Self> {
         let egl_lib = Library::new("libEGL.so.1").context("load libEGL.so.1")?;
         let gles_lib = Library::new("libGLESv2.so.2").context("load libGLESv2.so.2")?;
 
         let egl_get_proc: FnEglGetProcAddress = *egl_lib.get(b"eglGetProcAddress\0")?;
         let egl_get_error: FnEglGetError = *egl_lib.get(b"eglGetError\0")?;
+        let egl_get_current_context: FnEglGetCurrentContext =
+            *egl_lib.get(b"eglGetCurrentContext\0")?;
         let egl_initialize: FnEglInitialize = *egl_lib.get(b"eglInitialize\0")?;
         let egl_bind_api: FnEglBindApi = *egl_lib.get(b"eglBindAPI\0")?;
         let egl_choose_config: FnEglChooseConfig = *egl_lib.get(b"eglChooseConfig\0")?;
@@ -298,9 +400,9 @@ impl GlesCompositor {
 
         let channel_bits = if ten_bit { 10 } else { 8 };
         let target_visual = if ten_bit {
-            DRM_FORMAT_XRGB2101010
+            DRM_FORMAT_XRGB2101010 as EGLint
         } else {
-            DRM_FORMAT_XRGB8888
+            DRM_FORMAT_XRGB8888 as EGLint
         };
 
         let cfg_attribs = [
@@ -335,7 +437,6 @@ impl GlesCompositor {
             );
         }
 
-        // Mesa GBM requires EGL_NATIVE_VISUAL_ID to match the GBM surface format (XR24 or XR30).
         let mut matched_config: Option<EGLConfig> = None;
         for &cand in &configs[..(num_configs as usize)] {
             let mut visual_id: EGLint = 0;
@@ -414,6 +515,8 @@ impl GlesCompositor {
         let gl_active_texture: FnGlActiveTexture = *gles_lib.get(b"glActiveTexture\0")?;
         let gl_bind_texture: FnGlBindTexture = *gles_lib.get(b"glBindTexture\0")?;
         let gl_tex_parameteri: FnGlTexParameteri = *gles_lib.get(b"glTexParameteri\0")?;
+        let gl_pixel_storei: FnGlPixelStorei = *gles_lib.get(b"glPixelStorei\0")?;
+        let gl_tex_image_2d: FnGlTexImage2D = *gles_lib.get(b"glTexImage2D\0")?;
         let gl_enable_vertex_attrib_array: FnGlEnableVertexAttribArray =
             *gles_lib.get(b"glEnableVertexAttribArray\0")?;
         let gl_vertex_attrib_pointer: FnGlVertexAttribPointer =
@@ -533,6 +636,7 @@ impl GlesCompositor {
             mode_uni,
             phys_w,
             phys_h,
+            egl_get_current_context,
             egl_make_current,
             egl_swap_buffers,
             egl_create_image_khr,
@@ -551,6 +655,8 @@ impl GlesCompositor {
             gl_active_texture,
             gl_bind_texture,
             gl_tex_parameteri,
+            gl_pixel_storei,
+            gl_tex_image_2d,
             gl_enable_vertex_attrib_array,
             gl_vertex_attrib_pointer,
             gl_draw_arrays,
@@ -561,16 +667,34 @@ impl GlesCompositor {
             gl_egl_image_target_tex,
             pending_textures: Vec::new(),
             pending_images: Vec::new(),
+            logged_import_failures: HashSet::new(),
+            cpu_fallback_scratch: Vec::new(),
+            cpu_fallback_active,
         })
     }
 
-    pub fn begin_frame(&mut self) {
+    /// Ensure this compositor's EGL context is current on the calling thread.
+    pub fn ensure_current(&mut self) -> Result<()> {
+        unsafe {
+            if (self.egl_get_current_context)() != self.context
+                && (self.egl_make_current)(self.display, self.surface, self.surface, self.context)
+                    != EGL_TRUE
+            {
+                bail!("eglMakeCurrent failed in ensure_current()");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn begin_frame(&mut self) -> Result<()> {
+        self.ensure_current()?;
         unsafe {
             (self.gl_viewport)(0, 0, self.phys_w as GLsizei, self.phys_h as GLsizei);
             (self.gl_clear_color)(0.0, 0.0, 0.0, 1.0);
             (self.gl_clear)(GL_COLOR_BUFFER_BIT);
             (self.gl_use_program)(self.program);
         }
+        Ok(())
     }
 
     pub fn blit_frame(
@@ -585,20 +709,21 @@ impl GlesCompositor {
         if let Some(ref sync_fd) = frame.sync_file_fd {
             wait_sync_file(sync_fd.as_raw_fd(), 50);
         }
-        let Some(dmabuf) = frame.dma_buf_fds.first() else {
+        if frame.dma_buf_fds.is_empty() {
             return;
-        };
+        }
+        let plane_fds: Vec<c_int> = frame.dma_buf_fds.iter().map(|f| f.as_raw_fd()).collect();
         unsafe {
             (self.gl_disable)(GL_BLEND);
             (self.gl_uniform1i)(self.mode_uni, if convert_sdr_to_pq { 1 } else { 0 });
             self.blit_dmabuf(
-                dmabuf.as_raw_fd(),
+                &plane_fds,
                 frame.width,
                 frame.height,
                 frame.format,
                 frame.modifier,
-                frame.offset[0],
-                frame.pitch[0],
+                &frame.offset,
+                &frame.pitch,
                 dst_x as i32,
                 dst_y as i32,
                 dst_w,
@@ -636,18 +761,19 @@ impl GlesCompositor {
         let v0 = ((cursor.src_y as f32) / 65536.0 / h_f).clamp(0.0, 1.0);
         let u1 = (((cursor.src_x + cursor.src_w) as f32) / 65536.0 / w_f).clamp(0.0, 1.0);
         let v1 = (((cursor.src_y + cursor.src_h) as f32) / 65536.0 / h_f).clamp(0.0, 1.0);
+        let plane_fds = [dmabuf.as_raw_fd()];
         unsafe {
             (self.gl_enable)(GL_BLEND);
             (self.gl_blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             (self.gl_uniform1i)(self.mode_uni, if convert_sdr_to_pq { 1 } else { 0 });
             self.blit_dmabuf(
-                dmabuf.as_raw_fd(),
+                &plane_fds,
                 cursor.width,
                 cursor.height,
                 cursor.format,
                 cursor.modifier,
-                cursor.offset[0],
-                cursor.pitch[0],
+                &cursor.offset,
+                &cursor.pitch,
                 monitor_x as i32 + cursor.crtc_x,
                 monitor_y as i32 + cursor.crtc_y,
                 cursor.crtc_w,
@@ -662,9 +788,9 @@ impl GlesCompositor {
     }
 
     pub fn end_frame_and_swap(&mut self) -> Result<()> {
+        self.ensure_current()?;
         unsafe {
             (self.gl_finish)();
-            // Only destroy imported textures & EGLImages AFTER the GPU has finished sampling them.
             if !self.pending_textures.is_empty() {
                 (self.gl_delete_textures)(
                     self.pending_textures.len() as GLsizei,
@@ -685,13 +811,13 @@ impl GlesCompositor {
     #[allow(clippy::too_many_arguments)]
     unsafe fn blit_dmabuf(
         &mut self,
-        dmabuf_fd: c_int,
+        plane_fds: &[c_int],
         width: u32,
         height: u32,
         fourcc: u32,
         modifier: u64,
-        offset: u32,
-        pitch: u32,
+        offsets: &[u32; 4],
+        pitches: &[u32; 4],
         dst_x: i32,
         dst_y: i32,
         dst_w: u32,
@@ -701,7 +827,12 @@ impl GlesCompositor {
         u1: f32,
         v1: f32,
     ) {
-        let mut attribs = Vec::with_capacity(18);
+        let num_planes = plane_fds.len().min(4);
+        if num_planes == 0 {
+            return;
+        }
+
+        let mut attribs = Vec::with_capacity(8 + num_planes * 10);
         attribs.extend_from_slice(&[
             EGL_WIDTH,
             width as EGLint,
@@ -709,20 +840,25 @@ impl GlesCompositor {
             height as EGLint,
             EGL_LINUX_DRM_FOURCC_EXT,
             fourcc as EGLint,
-            EGL_DMA_BUF_PLANE0_FD_EXT,
-            dmabuf_fd,
-            EGL_DMA_BUF_PLANE0_OFFSET_EXT,
-            offset as EGLint,
-            EGL_DMA_BUF_PLANE0_PITCH_EXT,
-            pitch as EGLint,
         ]);
-        if modifier != DRM_FORMAT_MOD_INVALID {
+        for (i, &fd) in plane_fds.iter().take(num_planes).enumerate() {
+            let (fd_k, off_k, pitch_k, mod_lo_k, mod_hi_k) = PLANE_ATTRS[i];
             attribs.extend_from_slice(&[
-                EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
-                (modifier & 0xffff_ffff) as EGLint,
-                EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
-                (modifier >> 32) as EGLint,
+                fd_k,
+                fd,
+                off_k,
+                offsets[i] as EGLint,
+                pitch_k,
+                pitches[i] as EGLint,
             ]);
+            if modifier != DRM_FORMAT_MOD_INVALID {
+                attribs.extend_from_slice(&[
+                    mod_lo_k,
+                    (modifier & 0xffff_ffff) as EGLint,
+                    mod_hi_k,
+                    (modifier >> 32) as EGLint,
+                ]);
+            }
         }
         attribs.push(EGL_NONE);
 
@@ -733,32 +869,52 @@ impl GlesCompositor {
             std::ptr::null_mut(),
             attribs.as_ptr(),
         );
-        if image == EGL_NO_IMAGE_KHR {
-            warn!(
-                width,
-                height,
-                fourcc = format!("0x{fourcc:08x}"),
-                modifier = format!("0x{modifier:016x}"),
-                "eglCreateImageKHR failed for DMA-BUF"
-            );
-            return;
-        }
 
         let mut tex: GLuint = 0;
-        (self.gl_gen_textures)(1, &mut tex);
-        (self.gl_active_texture)(GL_TEXTURE0);
-        (self.gl_bind_texture)(GL_TEXTURE_2D, tex);
-        (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        (self.gl_egl_image_target_tex)(GL_TEXTURE_2D, image);
+        let mut imported_image: Option<EGLImageKHR> = None;
+
+        if image != EGL_NO_IMAGE_KHR {
+            (self.gl_gen_textures)(1, &mut tex);
+            (self.gl_active_texture)(GL_TEXTURE0);
+            (self.gl_bind_texture)(GL_TEXTURE_2D, tex);
+            (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            (self.gl_egl_image_target_tex)(GL_TEXTURE_2D, image);
+            imported_image = Some(image);
+        } else {
+            // Cross-GPU mixed-vendor fallback (e.g. Intel/AMD iGPU <-> NVIDIA dGPU):
+            // copy linear DMA-BUF through system RAM via DMA_BUF_IOCTL_SYNC + mmap -> glTexImage2D.
+            if self.logged_import_failures.insert((fourcc, modifier)) {
+                warn!(
+                    width,
+                    height,
+                    fourcc = format!("0x{fourcc:08x}"),
+                    modifier = format!("0x{modifier:016x}"),
+                    planes = num_planes,
+                    "eglCreateImageKHR failed for DMA-BUF; attempting linear system-RAM copy fallback"
+                );
+            }
+            if !self.upload_linear_dmabuf_cpu_fallback(
+                plane_fds[0],
+                width,
+                height,
+                fourcc,
+                modifier,
+                offsets[0],
+                pitches[0],
+                &mut tex,
+            ) {
+                return;
+            }
+            self.cpu_fallback_active.store(true, Ordering::Relaxed);
+        }
 
         // OpenGL viewport origin is bottom-left; flip Y from top-left screen coordinates.
         let gl_y = self.phys_h as i32 - dst_y - dst_h as i32;
         (self.gl_viewport)(dst_x, gl_y, dst_w as GLsizei, dst_h as GLsizei);
 
-        // Full-viewport quad with top-left UV origin matching DRM scanout buffers.
         let verts: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
         let uvs: [f32; 8] = [u0, v1, u1, v1, u0, v0, u1, v0];
 
@@ -782,15 +938,218 @@ impl GlesCompositor {
         );
         (self.gl_draw_arrays)(GL_TRIANGLE_STRIP, 0, 4);
 
-        // Defer cleanup until after glFinish() in end_frame_and_swap().
         self.pending_textures.push(tex);
-        self.pending_images.push(image);
+        if let Some(img) = imported_image {
+            self.pending_images.push(img);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn upload_linear_dmabuf_cpu_fallback(
+        &mut self,
+        dmabuf_fd: c_int,
+        width: u32,
+        height: u32,
+        fourcc: u32,
+        modifier: u64,
+        offset: u32,
+        pitch: u32,
+        out_tex: &mut GLuint,
+    ) -> bool {
+        if modifier != DRM_FORMAT_MOD_LINEAR && modifier != DRM_FORMAT_MOD_INVALID {
+            return false;
+        }
+        let Some(row_bytes) = (width as usize).checked_mul(4) else {
+            return false;
+        };
+        if (pitch as usize) < row_bytes || width == 0 || height == 0 {
+            return false;
+        }
+        let Some(map_body) = (pitch as usize).checked_mul(height as usize) else {
+            return false;
+        };
+        let Some(map_len) = (offset as usize).checked_add(map_body) else {
+            return false;
+        };
+        let Some(rgba_len) = row_bytes.checked_mul(height as usize) else {
+            return false;
+        };
+
+        let mut sync_start = DmaBufSync {
+            flags: DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ,
+        };
+        let _ = libc::ioctl(dmabuf_fd, DMA_BUF_IOCTL_SYNC, &mut sync_start);
+
+        let ptr = libc::mmap(
+            std::ptr::null_mut(),
+            map_len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            dmabuf_fd,
+            0,
+        );
+        if ptr == libc::MAP_FAILED {
+            let mut sync_end = DmaBufSync {
+                flags: DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ,
+            };
+            let _ = libc::ioctl(dmabuf_fd, DMA_BUF_IOCTL_SYNC, &mut sync_end);
+            return false;
+        }
+
+        let src_base = (ptr as *const u8).add(offset as usize);
+        let src_slice = std::slice::from_raw_parts(src_base, map_body);
+        self.cpu_fallback_scratch.resize(rgba_len, 0);
+
+        let ok = convert_linear_to_rgba8(
+            src_slice,
+            &mut self.cpu_fallback_scratch,
+            width as usize,
+            height as usize,
+            pitch as usize,
+            fourcc,
+        );
+
+        libc::munmap(ptr, map_len);
+        let mut sync_end = DmaBufSync {
+            flags: DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ,
+        };
+        let _ = libc::ioctl(dmabuf_fd, DMA_BUF_IOCTL_SYNC, &mut sync_end);
+
+        if !ok {
+            return false;
+        }
+
+        let mut tex: GLuint = 0;
+        (self.gl_gen_textures)(1, &mut tex);
+        (self.gl_active_texture)(GL_TEXTURE0);
+        (self.gl_bind_texture)(GL_TEXTURE_2D, tex);
+        (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        (self.gl_pixel_storei)(GL_UNPACK_ALIGNMENT, 1);
+        (self.gl_tex_image_2d)(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA as GLint,
+            width as GLsizei,
+            height as GLsizei,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            self.cpu_fallback_scratch.as_ptr() as *const c_void,
+        );
+        *out_tex = tex;
+        true
+    }
+}
+
+/// Convert a linear 32bpp DRM scanout buffer into tightly packed `RGBA8` for universal GLES2 upload.
+fn convert_linear_to_rgba8(
+    src: &[u8],
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+    pitch: usize,
+    fourcc: u32,
+) -> bool {
+    match fourcc {
+        DRM_FORMAT_XRGB8888 | DRM_FORMAT_ARGB8888 => {
+            let opaque = fourcc == DRM_FORMAT_XRGB8888;
+            for y in 0..height {
+                let srow = &src[y * pitch..y * pitch + width * 4];
+                let drow = &mut dst[y * width * 4..(y + 1) * width * 4];
+                for x in 0..width {
+                    let b = srow[x * 4];
+                    let g = srow[x * 4 + 1];
+                    let r = srow[x * 4 + 2];
+                    let a = if opaque { 255 } else { srow[x * 4 + 3] };
+                    drow[x * 4] = r;
+                    drow[x * 4 + 1] = g;
+                    drow[x * 4 + 2] = b;
+                    drow[x * 4 + 3] = a;
+                }
+            }
+            true
+        }
+        DRM_FORMAT_XBGR8888 | DRM_FORMAT_ABGR8888 => {
+            let opaque = fourcc == DRM_FORMAT_XBGR8888;
+            for y in 0..height {
+                let srow = &src[y * pitch..y * pitch + width * 4];
+                let drow = &mut dst[y * width * 4..(y + 1) * width * 4];
+                drow.copy_from_slice(srow);
+                if opaque {
+                    for x in 0..width {
+                        drow[x * 4 + 3] = 255;
+                    }
+                }
+            }
+            true
+        }
+        DRM_FORMAT_XRGB2101010 | DRM_FORMAT_ARGB2101010 => {
+            let opaque = fourcc == DRM_FORMAT_XRGB2101010;
+            for y in 0..height {
+                let srow = &src[y * pitch..y * pitch + width * 4];
+                let drow = &mut dst[y * width * 4..(y + 1) * width * 4];
+                for x in 0..width {
+                    let px = u32::from_le_bytes([
+                        srow[x * 4],
+                        srow[x * 4 + 1],
+                        srow[x * 4 + 2],
+                        srow[x * 4 + 3],
+                    ]);
+                    let b = ((px & 0x3ff) >> 2) as u8;
+                    let g = (((px >> 10) & 0x3ff) >> 2) as u8;
+                    let r = (((px >> 20) & 0x3ff) >> 2) as u8;
+                    let a = if opaque {
+                        255
+                    } else {
+                        ((px >> 30) * 85) as u8
+                    };
+                    drow[x * 4] = r;
+                    drow[x * 4 + 1] = g;
+                    drow[x * 4 + 2] = b;
+                    drow[x * 4 + 3] = a;
+                }
+            }
+            true
+        }
+        DRM_FORMAT_XBGR2101010 | DRM_FORMAT_ABGR2101010 => {
+            let opaque = fourcc == DRM_FORMAT_XBGR2101010;
+            for y in 0..height {
+                let srow = &src[y * pitch..y * pitch + width * 4];
+                let drow = &mut dst[y * width * 4..(y + 1) * width * 4];
+                for x in 0..width {
+                    let px = u32::from_le_bytes([
+                        srow[x * 4],
+                        srow[x * 4 + 1],
+                        srow[x * 4 + 2],
+                        srow[x * 4 + 3],
+                    ]);
+                    let r = ((px & 0x3ff) >> 2) as u8;
+                    let g = (((px >> 10) & 0x3ff) >> 2) as u8;
+                    let b = (((px >> 20) & 0x3ff) >> 2) as u8;
+                    let a = if opaque {
+                        255
+                    } else {
+                        ((px >> 30) * 85) as u8
+                    };
+                    drow[x * 4] = r;
+                    drow[x * 4 + 1] = g;
+                    drow[x * 4 + 2] = b;
+                    drow[x * 4 + 3] = a;
+                }
+            }
+            true
+        }
+        _ => false,
     }
 }
 
 impl Drop for GlesCompositor {
     fn drop(&mut self) {
         unsafe {
+            let _ = self.ensure_current();
             if !self.pending_textures.is_empty() {
                 (self.gl_delete_textures)(
                     self.pending_textures.len() as GLsizei,
@@ -882,4 +1241,37 @@ unsafe fn compile_shader(
         bail!("failed to compile GLES2 shader (kind={kind})");
     }
     Ok(shader)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_linear_xrgb8888_and_2101010_to_rgba8() {
+        let src_xrgb = [0x11u8, 0x22, 0x33, 0x00, 0x44, 0x55, 0x66, 0x00];
+        let mut dst = [0u8; 8];
+        assert!(convert_linear_to_rgba8(
+            &src_xrgb,
+            &mut dst,
+            2,
+            1,
+            8,
+            DRM_FORMAT_XRGB8888
+        ));
+        assert_eq!(dst, [0x33, 0x22, 0x11, 255, 0x66, 0x55, 0x44, 255]);
+
+        let px: u32 = (1023 << 20) | (512 << 10) | 128;
+        let src_10 = px.to_le_bytes();
+        let mut dst_10 = [0u8; 4];
+        assert!(convert_linear_to_rgba8(
+            &src_10,
+            &mut dst_10,
+            1,
+            1,
+            4,
+            DRM_FORMAT_XRGB2101010
+        ));
+        assert_eq!(dst_10, [255, 128, 32, 255]);
+    }
 }

@@ -69,21 +69,30 @@ fn parse_split_ratio(s: &str) -> Result<f32, String> {
         .parse()
         .map_err(|_| format!("invalid ratio '{s}': expected a number in 0.1..=0.9"))?;
     if !v.is_finite() || !(0.1..=0.9).contains(&v) {
-        return Err(format!("split ratio must be a finite number in 0.1..=0.9 (got {v})"));
+        return Err(format!(
+            "split ratio must be a finite number in 0.1..=0.9 (got {v})"
+        ));
     }
     Ok(v)
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Show physical display, active layout, and virtual output status
+    /// Show physical displays, active layouts, and virtual output status
     Status,
-    /// List configured virtual monitor layouts
-    List,
-    /// Hot-switch to another configured layout without restarting your desktop
+    /// List configured virtual monitor layouts for a connector
+    List {
+        /// Target display ID or connector (e.g. "DP-1", "card1:HDMI-A-2")
+        #[arg(short, long)]
+        display: Option<String>,
+    },
+    /// Hot-switch to another configured layout on a connector without restarting your desktop
     Layout {
-        /// Name of the layout profile (e.g. dual-16x9-right, triple-left-stack, dual-50-50, triple, single)
+        /// Name of the layout profile
         name: String,
+        /// Target display ID or connector (e.g. "DP-1", "card1:HDMI-A-2")
+        #[arg(short, long)]
+        display: Option<String>,
     },
     /// Dynamically split an active virtual monitor on the fly
     Split {
@@ -94,12 +103,18 @@ enum Commands {
         /// Split ratio for the first half (0.1..=0.9, default 0.5)
         #[arg(short, long, value_parser = parse_split_ratio)]
         ratio: Option<f32>,
+        /// Target display ID or connector (e.g. "DP-1", "card1:HDMI-A-2")
+        #[arg(short = 'D', long)]
+        display: Option<String>,
     },
-    /// Apply an ad-hoc geometry on the fly (e.g. `vmonctl apply 880x720+0+0 880x720+0+720 2560x1440+880+0`)
+    /// Apply an ad-hoc geometry on the fly (e.g. `vmonctl apply 880x720+0+0 2560x1440+880+0`)
     Apply {
         /// Monitor specs in `[name=]WxH+X+Y` format
         #[arg(required = true)]
         specs: Vec<String>,
+        /// Target display ID or connector (e.g. "DP-1", "card1:HDMI-A-2")
+        #[arg(short, long)]
+        display: Option<String>,
     },
     /// Reload config.toml layouts without restarting vmon-presenter
     Reload,
@@ -158,49 +173,75 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Status => {
             let st = client.status()?;
-            println!(
-                "Physical:   {} ({}) {}x{}@{}Hz",
-                st.physical_card,
-                st.physical_connector,
-                st.physical_width,
-                st.physical_height,
-                st.physical_refresh_hz
-            );
-            println!(
-                "Virtual:    {} (capture: {})",
-                st.hermes_card, st.hermes_render_node
-            );
-            println!("Layout:     {}", st.active_layout);
-            println!("Presents:   {}", st.presents_total);
-            if st.max_outputs > 0 {
-                println!("Outputs ({}/{}):", st.outputs.len(), st.max_outputs);
-            } else {
-                println!("Outputs:");
-            }
-            for o in st.outputs {
+            for (i, d) in st.displays.iter().enumerate() {
+                if i > 0 {
+                    println!();
+                }
+                let mut flags = Vec::new();
+                if d.passthrough {
+                    flags.push("1:1 passthrough");
+                }
+                if d.cpu_fallback_active {
+                    flags.push("CPU fallback active");
+                }
+                let flag_str = if flags.is_empty() {
+                    String::new()
+                } else {
+                    format!("  [{}]", flags.join(", "))
+                };
                 println!(
-                    "  [{}] {:<12} {}x{}+{}+{}  frames={}  cursor={}",
-                    o.index,
-                    o.name,
-                    o.rect.width,
-                    o.rect.height,
-                    o.rect.x,
-                    o.rect.y,
-                    o.active_frames,
-                    if o.cursor_visible { "visible" } else { "hidden" }
+                    "Display:    {}  ({} / {}) {}x{}@{}Hz{flag_str}",
+                    d.id,
+                    d.physical_card,
+                    d.physical_connector,
+                    d.physical_width,
+                    d.physical_height,
+                    d.physical_refresh_hz
                 );
+                println!(
+                    "Virtual:    {} (capture: {})",
+                    d.hermes_card, d.hermes_render_node
+                );
+                println!("Layout:     {}", d.active_layout);
+                println!("Presents:   {}", d.presents_total);
+                if d.max_outputs > 0 {
+                    println!("Outputs ({}/{}):", d.outputs.len(), d.max_outputs);
+                } else {
+                    println!("Outputs:");
+                }
+                for o in &d.outputs {
+                    println!(
+                        "  [{}] {:<12} {}x{}+{}+{}  frames={}  cursor={}",
+                        o.index,
+                        o.name,
+                        o.rect.width,
+                        o.rect.height,
+                        o.rect.x,
+                        o.rect.y,
+                        o.active_frames,
+                        if o.cursor_visible { "visible" } else { "hidden" }
+                    );
+                }
             }
         }
-        Commands::List => {
-            let (active, daemon_layouts) = client.list_layouts()?;
+        Commands::List { display } => {
+            let (active, daemon_layouts) = client.list_layouts_for(display.as_deref())?;
             let user_cfg = load_user_config_if_present();
-            let (phys_w, phys_h) = if user_cfg.is_some() {
-                client
-                    .status()
-                    .map(|s| (s.physical_width, s.physical_height))
-                    .unwrap_or((0, 0))
-            } else {
-                (0, 0)
+            let (phys_w, phys_h, target_disp_id) = match client.status() {
+                Ok(st) => {
+                    let matched = display
+                        .as_deref()
+                        .and_then(|sel| {
+                            st.displays
+                                .iter()
+                                .find(|d| d.id == sel || d.physical_connector == sel)
+                        })
+                        .or_else(|| st.displays.first());
+                    matched
+                        .map(|d| (d.physical_width, d.physical_height, Some(d.id.clone())))
+                        .unwrap_or((0, 0, display.clone()))
+                }
+                Err(_) => (0, 0, display.clone()),
             };
 
             let daemon_map: BTreeMap<&str, &LayoutSummary> = daemon_layouts
@@ -208,34 +249,50 @@ fn main() -> Result<()> {
                 .map(|l| (l.name.as_str(), l))
                 .collect();
 
+            if let Some(ref did) = target_disp_id {
+                println!("Display: {did}");
+            }
             println!("Active layout: {active}\n");
             let mut seen = HashSet::new();
             let mut out_of_sync = false;
 
             if let Some((_, ref ucfg)) = user_cfg {
-                for name in ucfg.ordered_layout_names() {
-                    if !seen.insert(name.clone()) {
-                        continue;
+                let udisp = target_disp_id
+                    .as_deref()
+                    .and_then(|sel| ucfg.find_display_index(sel).ok())
+                    .map(|idx| &ucfg.displays[idx])
+                    .or_else(|| {
+                        if ucfg.displays.len() == 1 {
+                            ucfg.displays.first()
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(udisp) = udisp {
+                    for name in udisp.ordered_layout_names() {
+                        if !seen.insert(name.clone()) {
+                            continue;
+                        }
+                        let uprof = udisp.layouts[&name].resolved(phys_w, phys_h);
+                        let marker = if name == active { "*" } else { " " };
+                        let tag = match daemon_map.get(name.as_str()) {
+                            None => {
+                                out_of_sync = true;
+                                " [user-only]"
+                            }
+                            Some(d) if !d.monitors.is_empty() && d.monitors != uprof.monitors => {
+                                out_of_sync = true;
+                                " [differs from system]"
+                            }
+                            Some(_) => "",
+                        };
+                        println!(
+                            "{marker} {:<20} ({} monitors){tag}  {}",
+                            name,
+                            uprof.monitors.len(),
+                            uprof.description
+                        );
                     }
-                    let uprof = ucfg.layouts[&name].resolved(phys_w, phys_h);
-                    let marker = if name == active { "*" } else { " " };
-                    let tag = match daemon_map.get(name.as_str()) {
-                        None => {
-                            out_of_sync = true;
-                            " [user-only]"
-                        }
-                        Some(d) if !d.monitors.is_empty() && d.monitors != uprof.monitors => {
-                            out_of_sync = true;
-                            " [differs from system]"
-                        }
-                        Some(_) => "",
-                    };
-                    println!(
-                        "{marker} {:<20} ({} monitors){tag}  {}",
-                        name,
-                        uprof.monitors.len(),
-                        uprof.description
-                    );
                 }
             }
 
@@ -266,45 +323,77 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Layout { name } => {
+        Commands::Layout { name, display } => {
             let user_cfg = load_user_config_if_present();
-            let daemon_layouts = client.list_layouts().ok().map(|(_, ls)| ls);
+            let daemon_layouts = client
+                .list_layouts_for(display.as_deref())
+                .ok()
+                .map(|(_, ls)| ls);
             if let Some((ref upath, ref ucfg)) = user_cfg {
-                if let Some(raw_prof) = ucfg.layouts.get(&name) {
-                    let st = client.status()?;
-                    let resolved = raw_prof.resolved(st.physical_width, st.physical_height);
-                    let daemon_match = daemon_layouts
-                        .as_ref()
-                        .and_then(|ls| ls.iter().find(|l| l.name == name));
-                    let matches_daemon = daemon_match
-                        .map(|d| !d.monitors.is_empty() && d.monitors == resolved.monitors)
-                        .unwrap_or(false);
-                    if matches_daemon {
-                        println!("{}", client.set_layout(&name)?);
-                    } else {
-                        println!(
-                            "{}",
-                            client.apply_named_custom(&name, resolved.monitors)?
-                        );
-                        println!(
-                            "Note: applied from {} (not synced to {}). Run 'vmonctl system sync-config' to persist.",
-                            upath.display(),
-                            systemd::SYSTEM_CONFIG_PATH
-                        );
+                let st = client.status().ok();
+                let target_idx = display
+                    .as_deref()
+                    .and_then(|sel| ucfg.find_display_index(sel).ok())
+                    .or_else(|| (ucfg.displays.len() == 1).then_some(0));
+                if let Some(idx) = target_idx {
+                    let udisp = &ucfg.displays[idx];
+                    if let Some(raw_prof) = udisp.layouts.get(&name) {
+                        let (pw, ph) = st
+                            .as_ref()
+                            .and_then(|s| {
+                                display
+                                    .as_deref()
+                                    .and_then(|sel| {
+                                        s.displays
+                                            .iter()
+                                            .find(|d| d.id == sel || d.physical_connector == sel)
+                                    })
+                                    .or_else(|| s.displays.first())
+                            })
+                            .map(|d| (d.physical_width, d.physical_height))
+                            .unwrap_or((0, 0));
+                        let resolved = raw_prof.resolved(pw, ph);
+                        let daemon_match = daemon_layouts
+                            .as_ref()
+                            .and_then(|ls| ls.iter().find(|l| l.name == name));
+                        let matches_daemon = daemon_match
+                            .map(|d| !d.monitors.is_empty() && d.monitors == resolved.monitors)
+                            .unwrap_or(false);
+                        if matches_daemon {
+                            println!("{}", client.set_layout_for(&name, display.as_deref())?);
+                        } else {
+                            println!(
+                                "{}",
+                                client.apply_custom_for(
+                                    resolved.monitors,
+                                    Some(&name),
+                                    display.as_deref()
+                                )?
+                            );
+                            println!(
+                                "Note: applied from {} (not synced to {}). Run 'vmonctl system sync-config' to persist.",
+                                upath.display(),
+                                systemd::SYSTEM_CONFIG_PATH
+                            );
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 }
             }
-            println!("{}", client.set_layout(name)?);
+            println!("{}", client.set_layout_for(name, display.as_deref())?);
         }
         Commands::Split {
             target,
             direction,
             ratio,
+            display,
         } => {
-            println!("{}", client.split_monitor(target, direction.into(), ratio)?);
+            println!(
+                "{}",
+                client.split_monitor_for(target, direction.into(), ratio, display.as_deref())?
+            );
         }
-        Commands::Apply { specs } => {
+        Commands::Apply { specs, display } => {
             if specs.len() > MAX_VIRTUAL_OUTPUTS as usize {
                 anyhow::bail!(
                     "cannot apply {} virtual monitors: Hermes-KMS supports at most {MAX_VIRTUAL_OUTPUTS} virtual monitors per card",
@@ -316,7 +405,10 @@ fn main() -> Result<()> {
                 .enumerate()
                 .map(|(i, s)| parse_monitor_spec(s, i))
                 .collect::<Result<Vec<_>>>()?;
-            println!("{}", client.apply_custom(monitors)?);
+            println!(
+                "{}",
+                client.apply_custom_for(monitors, None, display.as_deref())?
+            );
         }
         Commands::Reload => {
             println!("{}", client.reload_config()?);
@@ -372,12 +464,53 @@ fn main() -> Result<()> {
         } => match action {
             SystemAction::Status => {
                 let st = systemd::InstallationStatus::probe();
-                println!("Systemd units:      {}", if st.units_installed { "installed" } else { "not installed" });
+                println!(
+                    "Systemd units:      {}",
+                    if st.units_installed {
+                        "installed"
+                    } else {
+                        "not installed"
+                    }
+                );
                 println!("Boot state:         {}", st.unit_file_state);
-                println!("Udev rule (/etc):   {}", if st.udev_permanent { "installed" } else { "not installed" });
-                println!("Udev rule (RAM):    {}", if st.udev_ram_only { "active" } else { "inactive" });
-                println!("Binaries (/usr/local/bin): {}", if st.binaries_installed { "installed" } else { "not installed" });
-                println!("Config (/etc/vmon): {}", if st.system_config_installed { "installed" } else { "not installed" });
+                println!(
+                    "Udev rule (/etc):   {}",
+                    if st.udev_permanent {
+                        "installed"
+                    } else {
+                        "not installed"
+                    }
+                );
+                println!(
+                    "Udev rule (RAM):    {}",
+                    if st.udev_ram_only {
+                        "active"
+                    } else {
+                        "inactive"
+                    }
+                );
+                println!(
+                    "Binaries:           {}",
+                    if st.binaries_installed {
+                        "installed"
+                    } else {
+                        "not installed"
+                    }
+                );
+                println!(
+                    "Config (/etc/vmon): {}",
+                    if st.system_config_installed {
+                        "installed"
+                    } else {
+                        "not installed"
+                    }
+                );
+                let cards = systemd::detect_physical_card_names(
+                    VmonConfig::user_config_path().as_deref(),
+                );
+                if !cards.is_empty() {
+                    println!("Isolated GPU(s):    {}", cards.join(", "));
+                }
                 if let Some(upath) = VmonConfig::user_config_path() {
                     if upath.exists() {
                         let synced = VmonConfig::user_and_system_layouts_match(
@@ -396,7 +529,11 @@ fn main() -> Result<()> {
                 }
                 println!(
                     "Hermes-KMS module:  {} (loaded: {})",
-                    if st.hermes_module_installed { "installed (DKMS)" } else { "not installed" },
+                    if st.hermes_module_installed {
+                        "installed (DKMS)"
+                    } else {
+                        "not installed"
+                    },
                     if st.hermes_module_loaded { "yes" } else { "no" }
                 );
                 let gdm = systemd::gdm_monitors_status();
@@ -416,7 +553,7 @@ fn main() -> Result<()> {
                 if systemd::is_root() {
                     let exe = std::env::current_exe()?;
                     let bin_dir = exe.parent().unwrap_or(std::path::Path::new("."));
-                    let cfg = vmon_core::config::VmonConfig::find_default_path();
+                    let cfg = VmonConfig::find_default_path();
                     println!(
                         "{}",
                         systemd::install_system_files(bin_dir, Some(&cfg), enable)?
@@ -440,7 +577,7 @@ fn main() -> Result<()> {
                 if systemd::is_root() {
                     let exe = std::env::current_exe()?;
                     let bin_dir = exe.parent().unwrap_or(std::path::Path::new("."));
-                    let cfg = vmon_core::config::VmonConfig::find_default_path();
+                    let cfg = VmonConfig::find_default_path();
                     println!("{}", systemd::start_ram_test(bin_dir, &cfg)?);
                 } else {
                     println!(

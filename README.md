@@ -9,13 +9,15 @@ Desktop-environment and window-manager agnostic virtual monitor splitting ("Soft
 
 ## Limitations
 
-- ❌ **Single physical monitor per GPU (no same-GPU multi-monitor support yet):**
-  - `99-vmon-seat.rules` isolates the **entire** DRM card (`KERNEL=="cardN"`) from `seat0`, and `vmon-presenter` currently drives only **one** physical connector/CRTC. Any other physical monitors plugged into that same GPU will be hidden from your desktop compositor and remain blank.
-  - ⚠️ **Laptops with a single GPU:** An external monitor plugged into the same GPU will stay blank ("No Signal") while logged in. On reboot with `connector = "auto"`, `vmon-presenter` picks the first connected output reported by DRM (which could be either `eDP-1` or the external monitor, leaving the other black). If you pin a specific external connector and later unplug it, `vmon-presenter` fails to start and `vmon-fallback.service` automatically disables the udev rule to restore the native display.
-  - ℹ️ **Multi-GPU setups** (e.g. iGPU + dGPU, or laptops with an external port wired to the dGPU) can partially work if you isolate only the GPU driving the monitor you want to split and explicitly set `[physical] card` and `connector` in `/etc/vmon/config.toml` (`"auto"` picks the first non-Hermes card/connector with a connected display). Monitors on the other GPU continue to be driven normally alongside the virtual outputs.
-- ℹ️ **Maximum of 8 virtual monitors per virtual card:**
-  - Hermes-KMS enforces a hard cap of **8** outputs per virtual DRM card (`HERMES_KMS_MAX_OUTPUTS = 8`). Because `vmon-presenter` creates a single configfs virtual card, a single instance can expose at most **8** virtual monitors (**4** by default via `virtual_driver.max_outputs`).
-  - The output count is fixed when the virtual card is created, so changing `virtual_driver.max_outputs` requires restarting `vmon-presenter`. Both `vmon-gui` and `vmonctl` enforce this limit and cannot create more virtual monitors than allowed.
+- ✅ **Multi-physical-monitor support (same-GPU & multi-GPU):**
+  - Configure multiple `[[displays]]` entries per connector `(card, connector)` — each owns its own strictly scoped `layouts` and its own Hermes-KMS `role=host` configfs card (up to 8 virtual outputs *per physical display*).
+  - **Zero-blank-screen laptop support:** Any unconfigured connected monitor on an isolated GPU card is automatically exposed as a **1:1 fullscreen passthrough** virtual output (`auto_passthrough_siblings = true` by default), and live DRM hotplug/unplug (`NETLINK_KOBJECT_UEVENT` + fallback scan) immediately lights up plugged-in external displays and tears them down cleanly on unplug without triggering `vmon-fallback.service`.
+  - **Mixed-vendor multi-GPU fallback:** If direct cross-GPU `DMA-BUF` import fails (e.g. Intel/AMD iGPU + NVIDIA dGPU laptops), `vmon-presenter` automatically falls back to a read-only linear system-RAM copy (`DMA_BUF_IOCTL_SYNC` + `mmap` → `glTexImage2D`) and reports `cpu_fallback_active` in status instead of leaving the screen blank.
+  - **Same-GPU passthrough trade-offs:** Because Linux DRM master is per-`/dev/dri/cardN`, unsplit monitors on the *same* GPU still route through `vmon-presenter` (one extra GPU blit hop; VRR/FreeSync/G-Sync and Night Light / ICC LUT forwarding are not yet forwarded by Hermes-KMS). Monitors on an *unisolated* GPU remain 100% native on `seat0`.
+- ⚠️ **Breaking configuration change:** Legacy single-display `[physical]` / top-level `[layouts.*]` configuration format is **ignored** (and fails validation if no `[[displays]]` entries are present). Migrate to `[[displays]]` with per-connector `[displays.layouts.*]`.
+- ℹ️ **Maximum of 8 virtual monitors per physical display:**
+  - Hermes-KMS enforces a hard cap of **8** outputs per virtual DRM card (`HERMES_KMS_MAX_OUTPUTS = 8`). Because `vmon-presenter` creates one configfs virtual card per physical display, each physical display can expose at most **8** virtual monitors (**4** by default via `displays.virtual_driver.max_outputs`).
+  - The output count is fixed when the virtual card is created, so changing `max_outputs` requires restarting `vmon-presenter`. Both `vmon-gui` and `vmonctl` enforce this limit.
 
 ## Screenshots
 
@@ -118,4 +120,4 @@ sudo vmonctl system install --enable
 
 ## Backlog
 
-- [ ] **Multiple physical monitor support:** Support systems with multiple physical monitors attached to the same GPU (or split across multiple GPUs) — manage multiple CRTCs/connectors inside `vmon-presenter` so unsplit monitors pass through normally and/or each physical display can have its own virtual layout.
+- [ ] **Optional Hermes-KMS enhancements for passthrough parity:** Add VRR/Adaptive Sync (`VRR_ENABLED` / `vrr_capable`), real physical EDID HDR metadata/luminance passthrough, and `GAMMA_LUT` / `DEGAMMA_LUT` / `CTM` forwarding (Night Light / ICC profiles).

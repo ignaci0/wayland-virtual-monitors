@@ -105,22 +105,34 @@ fn load_udev_rule_template_in(root: &Path) -> String {
     UDEV_RULE_SRC.to_string()
 }
 
-/// Replace any `KERNEL=="cardN"` placeholder in a udev rule template with the target card name
-/// (e.g. `"card0"` or `"card1"`).
-pub fn render_udev_rule_for_card(template: &str, card_name: &str) -> String {
-    let mut out = String::with_capacity(template.len());
+/// Replace the `KERNEL=="cardN"` template line with one rule line per target card name
+/// (e.g. `["card0", "card1"]`).
+pub fn render_udev_rules_for_cards(template: &str, card_names: &[String]) -> String {
+    let mut unique: Vec<&str> = Vec::new();
+    for c in card_names {
+        let trimmed = c.trim();
+        if !trimmed.is_empty() && !unique.contains(&trimmed) {
+            unique.push(trimmed);
+        }
+    }
+    if unique.is_empty() {
+        return template.to_string();
+    }
+    let mut out = String::with_capacity(template.len() * unique.len());
     for line in template.lines() {
         if let Some(pos) = line.find("KERNEL==\"card") {
             let after = &line[pos + "KERNEL==\"card".len()..];
             if let Some(end_quote) = after.find('"') {
                 let prefix = &line[..pos];
                 let suffix = &after[end_quote + 1..];
-                out.push_str(prefix);
-                out.push_str("KERNEL==\"");
-                out.push_str(card_name);
-                out.push('"');
-                out.push_str(suffix);
-                out.push('\n');
+                for card_name in &unique {
+                    out.push_str(prefix);
+                    out.push_str("KERNEL==\"");
+                    out.push_str(card_name);
+                    out.push('"');
+                    out.push_str(suffix);
+                    out.push('\n');
+                }
                 continue;
             }
         }
@@ -130,20 +142,43 @@ pub fn render_udev_rule_for_card(template: &str, card_name: &str) -> String {
     out
 }
 
-/// Determine the physical DRM card basename (e.g. `"card0"`, `"card1"`) from config or sysfs.
-/// Skips `hermes-kms` virtual DRM cards when `physical.card == "auto"`.
-pub fn detect_physical_card_name(config_path: Option<&Path>) -> Option<String> {
+/// Determine the deduplicated, sorted list of physical DRM card basenames (e.g. `["card1"]` or
+/// `["card0", "card1"]`) from config or sysfs. Skips `hermes-kms` virtual DRM cards.
+pub fn detect_physical_card_names(config_path: Option<&Path>) -> Vec<String> {
+    let mut cards: Vec<String> = Vec::new();
+    let mut needs_auto = false;
+
     if let Some(path) = config_path {
         if let Ok(cfg) = VmonConfig::from_file(path) {
-            let c = cfg.physical.card.trim();
-            if c != "auto" && !c.is_empty() {
-                let base = Path::new(c).file_name()?.to_str()?;
-                if base.starts_with("card") {
-                    return Some(base.to_string());
+            for disp in &cfg.displays {
+                let c = disp.card.trim();
+                if c == "auto" || c.is_empty() {
+                    needs_auto = true;
+                } else if let Some(base) = crate::config::card_basename(c) {
+                    if !cards.iter().any(|existing| existing == base) {
+                        cards.push(base.to_string());
+                    }
                 }
             }
+        } else {
+            needs_auto = true;
+        }
+    } else {
+        needs_auto = true;
+    }
+
+    if needs_auto && cards.is_empty() {
+        if let Some(auto_card) = find_first_connected_physical_card() {
+            cards.push(auto_card);
         }
     }
+
+    cards.sort();
+    cards.dedup();
+    cards
+}
+
+fn find_first_connected_physical_card() -> Option<String> {
     for idx in 0..16 {
         let name = format!("card{idx}");
         let drm_dir = Path::new("/sys/class/drm").join(&name);
@@ -536,8 +571,9 @@ fn install_system_files_in(
     let _ = fs::remove_file(root_path(root, &format!("{UDEV_RULE_PATH}.disabled")));
     let mut udev_content = load_udev_rule_template_in(root);
     if root == Path::new("/") {
-        if let Some(card_name) = detect_physical_card_name(Some(&sys_cfg)) {
-            udev_content = render_udev_rule_for_card(&udev_content, &card_name);
+        let cards = detect_physical_card_names(Some(&sys_cfg));
+        if !cards.is_empty() {
+            udev_content = render_udev_rules_for_cards(&udev_content, &cards);
         }
     }
     fs::write(&udev_rule, udev_content).context("write 99-vmon-seat.rules")?;
@@ -968,8 +1004,9 @@ pub fn start_ram_test(bin_source_dir: &Path, config_path: &Path) -> Result<Strin
         fs::create_dir_all(parent).context("create /run/udev/rules.d")?;
     }
     let mut udev_content = load_udev_rule_template();
-    if let Some(card_name) = detect_physical_card_name(Some(config_path)) {
-        udev_content = render_udev_rule_for_card(&udev_content, &card_name);
+    let cards = detect_physical_card_names(Some(config_path));
+    if !cards.is_empty() {
+        udev_content = render_udev_rules_for_cards(&udev_content, &cards);
     }
     fs::write(RAM_UDEV_RULE_PATH, udev_content).context("write RAM udev rule")?;
     let reload_status = Command::new("/usr/bin/udevadm")
@@ -1326,11 +1363,18 @@ mod tests {
     }
 
     #[test]
-    fn renders_udev_rule_for_detected_card() {
+    fn renders_udev_rules_for_single_and_multiple_cards() {
         let tpl = "SUBSYSTEM==\"drm\", KERNEL==\"card1\", ENV{DEVTYPE}==\"drm_minor\", TAG-=\"seat\"\n";
         assert_eq!(
-            render_udev_rule_for_card(tpl, "card0"),
+            render_udev_rules_for_cards(tpl, &["card0".to_string()]),
             "SUBSYSTEM==\"drm\", KERNEL==\"card0\", ENV{DEVTYPE}==\"drm_minor\", TAG-=\"seat\"\n"
+        );
+        assert_eq!(
+            render_udev_rules_for_cards(
+                tpl,
+                &["card0".to_string(), "card1".to_string(), "card0".to_string()]
+            ),
+            "SUBSYSTEM==\"drm\", KERNEL==\"card0\", ENV{DEVTYPE}==\"drm_minor\", TAG-=\"seat\"\nSUBSYSTEM==\"drm\", KERNEL==\"card1\", ENV{DEVTYPE}==\"drm_minor\", TAG-=\"seat\"\n"
         );
     }
 

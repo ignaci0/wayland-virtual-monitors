@@ -1,36 +1,45 @@
 # Wayland Virtual Monitors (vmon) default configuration
-# Auto-detects the connected physical monitor, native resolution, and highest refresh rate.
+#
+# Uses per-connector [[displays]] entries. Each display owns its own layouts and
+# virtual_driver settings (one Hermes-KMS configfs host card per physical screen).
+# Legacy single-display [physical] / top-level [layouts.*] sections are ignored.
 
-default_layout = "fullscreen"
 socket_path = "/run/vmon/presenter.sock"
+# Automatically expose any unconfigured connected monitor on an isolated DRM card
+# as a 1:1 fullscreen passthrough virtual output so no screen on that GPU stays blank.
+auto_passthrough_siblings = true
 
-[physical]
+[[displays]]
+id = "primary"
 # Path to the DRM card driving your physical monitor, or "auto" to pick the first card with a connected display.
 card = "auto"
-# Connector name such as "HDMI-A-2" or "DP-1", or "auto" to pick the first connected output on the card.
+# Connector name such as "HDMI-A-2", "DP-1", or "eDP-1", or "auto" to pick the first connected output on the card.
 connector = "auto"
 # Target physical resolution (0 = use the connector's preferred native resolution).
 width = 0
 height = 0
 # Target refresh rate in Hz (0 = auto-select the highest available refresh rate for the chosen mode).
 refresh_hz = 0
+default_layout = "fullscreen"
 
-[virtual_driver]
-# Hermes-KMS configfs group name (created under /sys/kernel/config/hermes-kms/<group_name>)
+[displays.virtual_driver]
+# Optional Hermes-KMS configfs group name (empty = auto-derived per display).
 configfs_group = "vmon-host"
-# Maximum number of virtual outputs exposed simultaneously (1..=8)
+# Maximum number of virtual outputs exposed simultaneously on this display (1..=8).
 max_outputs = 4
-# Friendly monitor name and output prefix shown in GNOME / KDE / Sway / Hyprland
+# Friendly monitor name (1..=12 printable ASCII chars) and output prefix (1..=20 [A-Za-z0-9_-]).
 monitor_name = "VirtualMon"
 output_prefix = "VMON-"
-# Set to false for standard SDR, true to advertise 10-bit HDR10 on virtual outputs
+# Set to false for standard SDR, true to advertise 10-bit HDR10 on virtual outputs.
 hdr_enable = true
+# Populate Hermes-KMS physical_width_mm/height_mm from the physical connector's EDID size.
+auto_physical_mm = true
 
 # Single default profile: full physical screen (width=0 / height=0 resolves to physical native resolution)
-[layouts.fullscreen]
+[displays.layouts.fullscreen]
 description = "Single full-screen virtual monitor matching the physical display"
 
-[[layouts.fullscreen.monitors]]
+[[displays.layouts.fullscreen.monitors]]
 name = "main"
 x = 0
 y = 0

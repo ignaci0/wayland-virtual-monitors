@@ -1,8 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -14,13 +16,13 @@ use drm::Device as DrmDevice;
 use gbm::{AsRaw, BufferObject, BufferObjectFlags, Device as GbmDevice, Format, Surface as GbmSurface};
 use tracing::{debug, info, warn};
 
-use vmon_core::config::{PhysicalConfig, VirtualMonitorRect};
+use vmon_core::config::{DisplayConfig, VirtualMonitorRect};
 use vmon_core::hermes_uapi::{HERMES_KMS_COLORSPACE_BT2020_RGB, HERMES_KMS_COLORSPACE_DEFAULT};
 
 use crate::gles::GlesCompositor;
 use crate::hermes::{CapturedCursor, CapturedFrame, VirtualOutputSlot};
 
-/// Lightweight snapshot of active virtual output buffers taken while holding the state mutex,
+/// Lightweight snapshot of active virtual output buffers taken while holding the display mutex,
 /// so presentation (sync waits, GLES blits, page-flip waits) never blocks IPC requests.
 pub struct SlotSnapshot {
     pub rect: VirtualMonitorRect,
@@ -60,11 +62,355 @@ pub struct PhysicalInfo {
     pub width: u32,
     pub height: u32,
     pub refresh_hz: u32,
+    pub width_mm: u32,
+    pub height_mm: u32,
 }
 
-pub struct PhysicalDisplay {
+#[derive(Debug, Clone)]
+pub struct ConnectedConnector {
+    pub name: String,
+    #[allow(dead_code)]
+    pub width_mm: u32,
+    #[allow(dead_code)]
+    pub height_mm: u32,
+}
+
+struct FlipWaiter {
+    seq: AtomicU64,
+    lock: Mutex<()>,
+    cvar: Condvar,
+}
+
+impl FlipWaiter {
+    fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            lock: Mutex::new(()),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn signal(&self) {
+        self.seq.fetch_add(1, Ordering::Release);
+        let _guard = self.lock.lock();
+        self.cvar.notify_all();
+    }
+
+    fn current_seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    fn wait_since(&self, before_seq: u64, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.lock.lock().unwrap();
+        while self.seq.load(Ordering::Acquire) == before_seq {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next_guard, _) = self.cvar.wait_timeout(guard, remaining).unwrap();
+            guard = next_guard;
+        }
+        true
+    }
+}
+
+/// Shared physical GPU device owning DRM master **once** per `/dev/dri/cardN` and
+/// demultiplexing `Event::PageFlip` events per CRTC so multiple displays on the same GPU
+/// never steal each other's flip completions.
+pub struct GpuDevice {
+    pub card_path: String,
+    pub card: Arc<Card>,
+    modeset_lock: Mutex<()>,
+    used_crtcs: Mutex<HashSet<crtc::Handle>>,
+    flip_waiters: Arc<Mutex<HashMap<crtc::Handle, Arc<FlipWaiter>>>>,
+    flip_running: Arc<AtomicBool>,
+    flip_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl GpuDevice {
+    pub fn open(card_path: &str) -> Result<Arc<Self>> {
+        let canonical = canonical_card_path(card_path);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&canonical)
+            .with_context(|| format!("open physical DRM card {canonical}"))?;
+        let card = Arc::new(Card(file));
+        card.acquire_master_lock().with_context(|| {
+            format!(
+                "failed to acquire DRM master on {canonical} (another display server or kmscon owns it; isolate {canonical} from seat0 via udev before starting)"
+            )
+        })?;
+        let _ = card.set_client_capability(drm::ClientCapability::Atomic, true);
+
+        let flip_waiters: Arc<Mutex<HashMap<crtc::Handle, Arc<FlipWaiter>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let flip_running = Arc::new(AtomicBool::new(true));
+
+        let card_for_thread = Arc::clone(&card);
+        let waiters_for_thread = Arc::clone(&flip_waiters);
+        let running_for_thread = Arc::clone(&flip_running);
+        let label = std::path::Path::new(&canonical)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("card")
+            .to_string();
+
+        let flip_thread = thread::Builder::new()
+            .name(format!("vmon-flip-{label}"))
+            .spawn(move || {
+                let fd = card_for_thread.0.as_raw_fd();
+                while running_for_thread.load(Ordering::Relaxed) {
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 50) };
+                    if rc < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        warn!("DRM event poll error: {err}");
+                        thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                    if rc == 0 {
+                        continue;
+                    }
+                    match card_for_thread.receive_events() {
+                        Ok(events) => {
+                            for ev in events {
+                                if let Event::PageFlip(pf) = ev {
+                                    if let Ok(map) = waiters_for_thread.lock() {
+                                        if let Some(waiter) = map.get(&pf.crtc) {
+                                            waiter.signal();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            warn!("receive DRM events failed: {err}");
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                }
+            })
+            .context("spawn per-card DRM page-flip dispatcher")?;
+
+        info!(card = %canonical, "acquired DRM master and started flip dispatcher");
+
+        Ok(Arc::new(Self {
+            card_path: canonical,
+            card,
+            modeset_lock: Mutex::new(()),
+            used_crtcs: Mutex::new(HashSet::new()),
+            flip_waiters,
+            flip_running,
+            flip_thread: Mutex::new(Some(flip_thread)),
+        }))
+    }
+
+    pub fn list_connected_connectors(&self) -> Vec<ConnectedConnector> {
+        list_connected_connectors(&self.card)
+    }
+
+    fn register_crtc_waiter(&self, crtc_h: crtc::Handle) -> Arc<FlipWaiter> {
+        let mut map = self.flip_waiters.lock().unwrap();
+        map.entry(crtc_h)
+            .or_insert_with(|| Arc::new(FlipWaiter::new()))
+            .clone()
+    }
+
+    fn unregister_crtc(&self, crtc_h: crtc::Handle) {
+        if let Ok(mut used) = self.used_crtcs.lock() {
+            used.remove(&crtc_h);
+        }
+        if let Ok(mut map) = self.flip_waiters.lock() {
+            map.remove(&crtc_h);
+        }
+    }
+}
+
+impl Drop for GpuDevice {
+    fn drop(&mut self) {
+        self.flip_running.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.flip_thread.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+/// Connector/CRTC reservation created on the coordinator/hotplug thread, moved into the
+/// display's dedicated presentation thread before creating its thread-local GBM/EGL context.
+pub struct PhysicalOutputReservation {
     pub info: PhysicalInfo,
-    card: Card,
+    gpu: Arc<GpuDevice>,
+    connector_handle: connector::Handle,
+    crtc_handle: crtc::Handle,
+    mode: Mode,
+    saved_crtc: Option<crtc::Info>,
+    colorspace_prop: Option<property::Handle>,
+    hdr_metadata_prop: Option<property::Handle>,
+    hdr_enable: bool,
+    released: bool,
+}
+
+impl PhysicalOutputReservation {
+    pub fn reserve(gpu: Arc<GpuDevice>, cfg: &DisplayConfig) -> Result<Self> {
+        let (connector_handle, connector_name, crtc_handle, mode, width_mm, height_mm) = {
+            let mut used = gpu.used_crtcs.lock().unwrap();
+            let res = select_connector_and_mode(&gpu.card, cfg, &mut used)?;
+            used.insert(res.2);
+            res
+        };
+
+        let width = mode.size().0 as u32;
+        let height = mode.size().1 as u32;
+        let refresh_hz = mode.vrefresh();
+
+        info!(
+            card = %gpu.card_path,
+            connector = %connector_name,
+            width,
+            height,
+            refresh_hz,
+            width_mm,
+            height_mm,
+            hdr_enable = cfg.virtual_driver.hdr_enable,
+            "reserved physical display connector & CRTC"
+        );
+
+        let (colorspace_prop, hdr_metadata_prop) = {
+            let _lock = gpu.modeset_lock.lock().unwrap();
+            reset_sdr_color_pipeline(&gpu.card, connector_handle, crtc_handle)
+        };
+        let saved_crtc = gpu.card.get_crtc(crtc_handle).ok();
+
+        Ok(Self {
+            info: PhysicalInfo {
+                card_path: gpu.card_path.clone(),
+                connector_name,
+                width,
+                height,
+                refresh_hz,
+                width_mm,
+                height_mm,
+            },
+            gpu,
+            connector_handle,
+            crtc_handle,
+            mode,
+            saved_crtc,
+            colorspace_prop,
+            hdr_metadata_prop,
+            hdr_enable: cfg.virtual_driver.hdr_enable,
+            released: false,
+        })
+    }
+
+    /// Create the thread-local `GbmDevice`, `GbmSurface`, and `GlesCompositor` on the calling
+    /// presentation thread.
+    pub fn into_output(
+        mut self,
+        cpu_fallback_active: Arc<AtomicBool>,
+    ) -> Result<PhysicalOutput> {
+        self.released = true;
+        let gbm_file = self
+            .gpu
+            .card
+            .0
+            .try_clone()
+            .context("clone DRM fd for per-output GBM device")?;
+        let gbm = GbmDevice::new(Card(gbm_file)).context("create GBM device on physical card")?;
+        let (width, height) = (self.info.width, self.info.height);
+
+        let (surface, compositor, ten_bit) = if self.hdr_enable {
+            match try_create_surface_and_gles(
+                &gbm,
+                width,
+                height,
+                Format::Xrgb2101010,
+                true,
+                Arc::clone(&cpu_fallback_active),
+            ) {
+                Ok((surf, comp)) => {
+                    info!(
+                        connector = %self.info.connector_name,
+                        "initialized 10-bit XRGB2101010 (XR30) HDR-capable scanout surface"
+                    );
+                    (surf, comp, true)
+                }
+                Err(err) => {
+                    warn!(
+                        connector = %self.info.connector_name,
+                        "10-bit XR30 surface unavailable ({err:#}), falling back to 8-bit XRGB8888"
+                    );
+                    let (surf, comp) = try_create_surface_and_gles(
+                        &gbm,
+                        width,
+                        height,
+                        Format::Xrgb8888,
+                        false,
+                        Arc::clone(&cpu_fallback_active),
+                    )?;
+                    (surf, comp, false)
+                }
+            }
+        } else {
+            let (surf, comp) = try_create_surface_and_gles(
+                &gbm,
+                width,
+                height,
+                Format::Xrgb8888,
+                false,
+                Arc::clone(&cpu_fallback_active),
+            )?;
+            (surf, comp, false)
+        };
+
+        let flip_waiter = self.gpu.register_crtc_waiter(self.crtc_handle);
+
+        Ok(PhysicalOutput {
+            info: self.info.clone(),
+            gpu: Arc::clone(&self.gpu),
+            connector_handle: self.connector_handle,
+            crtc_handle: self.crtc_handle,
+            mode: self.mode,
+            saved_crtc: self.saved_crtc.take(),
+            _gbm: gbm,
+            surface,
+            compositor,
+            fb_cache: HashMap::new(),
+            current_bo: None,
+            initialized_crtc: false,
+            ten_bit,
+            colorspace_prop: self.colorspace_prop,
+            hdr_metadata_prop: self.hdr_metadata_prop,
+            physical_is_hdr: false,
+            active_hdr_metadata: None,
+            hdr_blob_id: None,
+            flip_waiter,
+        })
+    }
+}
+
+impl Drop for PhysicalOutputReservation {
+    fn drop(&mut self) {
+        if !self.released {
+            self.gpu.unregister_crtc(self.crtc_handle);
+        }
+    }
+}
+
+pub struct PhysicalOutput {
+    pub info: PhysicalInfo,
+    gpu: Arc<GpuDevice>,
     connector_handle: connector::Handle,
     crtc_handle: crtc::Handle,
     mode: Mode,
@@ -81,102 +427,23 @@ pub struct PhysicalDisplay {
     physical_is_hdr: bool,
     active_hdr_metadata: Option<[u8; 32]>,
     hdr_blob_id: Option<u64>,
+    flip_waiter: Arc<FlipWaiter>,
 }
 
-impl PhysicalDisplay {
-    pub fn probe_only(cfg: &PhysicalConfig) -> Result<PhysicalInfo> {
-        let (card_path, card) = open_physical_card(cfg)?;
-        let (_conn, conn_name, _crtc, mode) = select_connector_and_mode(&card, cfg)?;
+impl PhysicalOutput {
+    pub fn probe_only(cfg: &DisplayConfig) -> Result<PhysicalInfo> {
+        let (card_path, card) = open_physical_card_for_probe(cfg)?;
+        let mut used = HashSet::new();
+        let (_conn, conn_name, _crtc, mode, width_mm, height_mm) =
+            select_connector_and_mode(&card, cfg, &mut used)?;
         Ok(PhysicalInfo {
             card_path,
             connector_name: conn_name,
             width: mode.size().0 as u32,
             height: mode.size().1 as u32,
             refresh_hz: mode.vrefresh(),
-        })
-    }
-
-    pub fn open(cfg: &PhysicalConfig, hdr_enable: bool) -> Result<Self> {
-        let (card_path, card) = open_physical_card(cfg)?;
-        let (connector_handle, connector_name, crtc_handle, mode) =
-            select_connector_and_mode(&card, cfg)?;
-
-        let width = mode.size().0 as u32;
-        let height = mode.size().1 as u32;
-        let refresh_hz = mode.vrefresh();
-
-        info!(
-            card = %card_path,
-            connector = %connector_name,
-            width,
-            height,
-            refresh_hz,
-            hdr_enable,
-            "selected physical ultrawide display"
-        );
-
-        card.acquire_master_lock().with_context(|| {
-            format!(
-                "failed to acquire DRM master on {card_path} (another display server or kmscon owns it; isolate {card_path} from seat0 via udev before starting)"
-            )
-        })?;
-
-        // Reset any leftover HDR / BT.2020 / Gamma LUT state on the physical connector & CRTC
-        // so SDR sRGB frames aren't displayed with blown-out contrast/saturation.
-        let (colorspace_prop, hdr_metadata_prop) =
-            reset_sdr_color_pipeline(&card, connector_handle, crtc_handle);
-
-        let saved_crtc = card.get_crtc(crtc_handle).ok();
-
-        // Duplicate fd for GBM so Card retains direct DRM control handle.
-        let gbm_file = card.0.try_clone().context("clone DRM fd for GBM")?;
-        let gbm = GbmDevice::new(Card(gbm_file)).context("create GBM device on physical card")?;
-
-        // Try 10-bit XRGB2101010 when HDR is enabled; fall back gracefully to 8-bit XRGB8888.
-        let (surface, compositor, ten_bit) = if hdr_enable {
-            match try_create_surface_and_gles(&gbm, width, height, Format::Xrgb2101010, true) {
-                Ok((surf, comp)) => {
-                    info!("initialized 10-bit XRGB2101010 (XR30) HDR-capable scanout surface");
-                    (surf, comp, true)
-                }
-                Err(err) => {
-                    warn!("10-bit XR30 surface unavailable ({err:#}), falling back to 8-bit XRGB8888");
-                    let (surf, comp) =
-                        try_create_surface_and_gles(&gbm, width, height, Format::Xrgb8888, false)?;
-                    (surf, comp, false)
-                }
-            }
-        } else {
-            let (surf, comp) =
-                try_create_surface_and_gles(&gbm, width, height, Format::Xrgb8888, false)?;
-            (surf, comp, false)
-        };
-
-        Ok(Self {
-            info: PhysicalInfo {
-                card_path,
-                connector_name,
-                width,
-                height,
-                refresh_hz,
-            },
-            card,
-            connector_handle,
-            crtc_handle,
-            mode,
-            saved_crtc,
-            _gbm: gbm,
-            surface,
-            compositor,
-            fb_cache: HashMap::new(),
-            current_bo: None,
-            initialized_crtc: false,
-            ten_bit,
-            colorspace_prop,
-            hdr_metadata_prop,
-            physical_is_hdr: false,
-            active_hdr_metadata: None,
-            hdr_blob_id: None,
+            width_mm,
+            height_mm,
         })
     }
 
@@ -195,9 +462,8 @@ impl PhysicalDisplay {
         }
 
         let phys_hdr = self.physical_is_hdr;
-        self.compositor.begin_frame();
+        self.compositor.begin_frame()?;
 
-        // 1. Blit every active virtual monitor into its configured physical region.
         for snap in snaps {
             if let Some(ref frame) = snap.frame {
                 let convert_sdr_to_pq = phys_hdr && !frame.hdr_valid;
@@ -212,10 +478,8 @@ impl PhysicalDisplay {
             }
         }
 
-        // 2. Overlay any visible hardware cursor plane on top.
         for snap in snaps {
             if let Some(ref cursor) = snap.cursor {
-                // Cursor buffers are sRGB ARGB8888; convert to PQ when physical output is HDR.
                 self.compositor
                     .blit_cursor(cursor, snap.rect.x, snap.rect.y, phys_hdr);
             }
@@ -233,9 +497,10 @@ impl PhysicalDisplay {
             Some(fb) => fb,
             None => {
                 let fb = self
+                    .gpu
                     .card
                     .add_planar_framebuffer(&next_bo, FbCmd2Flags::empty())
-                    .or_else(|_| self.card.add_framebuffer(&next_bo, 24, 32))
+                    .or_else(|_| self.gpu.card.add_framebuffer(&next_bo, 24, 32))
                     .context("drmModeAddFB2 on GBM buffer")?;
                 self.fb_cache.insert(handle, fb);
                 fb
@@ -243,7 +508,9 @@ impl PhysicalDisplay {
         };
 
         if !self.initialized_crtc {
-            self.card
+            let _lock = self.gpu.modeset_lock.lock().unwrap();
+            self.gpu
+                .card
                 .set_crtc(
                     self.crtc_handle,
                     Some(fb),
@@ -257,17 +524,25 @@ impl PhysicalDisplay {
             return Ok(());
         }
 
-        self.card
+        let before_seq = self.flip_waiter.current_seq();
+        self.gpu
+            .card
             .page_flip(self.crtc_handle, fb, PageFlipFlags::EVENT, None)
             .context("drmModePageFlip")?;
 
-        // Wait for VSync flip completion before releasing previous front buffer.
-        self.wait_page_flip()?;
+        if !self.flip_waiter.wait_since(before_seq, Duration::from_secs(1)) {
+            bail!(
+                "timed out waiting for DRM page flip completion on {} ({})",
+                self.info.card_path,
+                self.info.connector_name
+            );
+        }
         self.current_bo = Some(next_bo);
         Ok(())
     }
 
     fn sync_physical_hdr_state(&mut self, desired_hdr: Option<(u32, [u8; 32])>) {
+        let _lock = self.gpu.modeset_lock.lock().unwrap();
         match desired_hdr {
             Some((colorspace, metadata)) => {
                 if self.physical_is_hdr && self.active_hdr_metadata == Some(metadata) {
@@ -279,7 +554,7 @@ impl PhysicalDisplay {
                     HERMES_KMS_COLORSPACE_BT2020_RGB as u64
                 };
                 if let Some(hdr_prop) = self.hdr_metadata_prop {
-                    match self.card.create_property_blob(&metadata) {
+                    match self.gpu.card.create_property_blob(&metadata) {
                         Ok(property::Value::Blob(blob_id)) => {
                             let mut req = AtomicModeReq::new();
                             if let Some(cs_prop) = self.colorspace_prop {
@@ -287,25 +562,33 @@ impl PhysicalDisplay {
                             }
                             req.add_raw_property(self.connector_handle.into(), hdr_prop, blob_id);
                             if let Err(err) = self
+                                .gpu
                                 .card
                                 .atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req)
                             {
                                 warn!(
+                                    connector = %self.info.connector_name,
                                     "atomic_commit(ALLOW_MODESET) for HDR10 failed: {err}"
                                 );
-                                let _ = self.card.destroy_property_blob(blob_id);
+                                let _ = self.gpu.card.destroy_property_blob(blob_id);
                                 return;
                             }
                             if let Some(old_blob) = self.hdr_blob_id.replace(blob_id) {
-                                let _ = self.card.destroy_property_blob(old_blob);
+                                let _ = self.gpu.card.destroy_property_blob(old_blob);
                             }
                             self.physical_is_hdr = true;
                             self.active_hdr_metadata = Some(metadata);
-                            info!("enabled physical HDR10 output via atomic modeset (BT2020_RGB + HDR_OUTPUT_METADATA)");
+                            info!(
+                                connector = %self.info.connector_name,
+                                "enabled physical HDR10 output via atomic modeset (BT2020_RGB + HDR_OUTPUT_METADATA)"
+                            );
                         }
                         Ok(_) => {}
                         Err(err) => {
-                            warn!("failed to create HDR_OUTPUT_METADATA blob: {err}");
+                            warn!(
+                                connector = %self.info.connector_name,
+                                "failed to create HDR_OUTPUT_METADATA blob: {err}"
+                            );
                         }
                     }
                 }
@@ -326,85 +609,64 @@ impl PhysicalDisplay {
                     req.add_raw_property(self.connector_handle.into(), hdr_prop, 0);
                 }
                 if let Err(err) = self
+                    .gpu
                     .card
                     .atomic_commit(AtomicCommitFlags::ALLOW_MODESET, req)
                 {
-                    warn!("atomic_commit(ALLOW_MODESET) back to SDR failed: {err}");
+                    warn!(
+                        connector = %self.info.connector_name,
+                        "atomic_commit(ALLOW_MODESET) back to SDR failed: {err}"
+                    );
                 }
                 if let Some(old_blob) = self.hdr_blob_id.take() {
-                    let _ = self.card.destroy_property_blob(old_blob);
+                    let _ = self.gpu.card.destroy_property_blob(old_blob);
                 }
                 self.physical_is_hdr = false;
                 self.active_hdr_metadata = None;
-                info!("switched physical output back to SDR via atomic modeset");
-            }
-        }
-    }
-
-    fn wait_page_flip(&self) -> Result<()> {
-        let fd = self.card.0.as_raw_fd();
-        let deadline = Instant::now() + Duration::from_secs(1);
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                bail!("timed out waiting for DRM page flip completion");
-            }
-            let wait_ms = remaining.as_millis().min(200) as i32;
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms.max(1)) };
-            if rc < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EINTR) {
-                    continue;
-                }
-                bail!("poll on DRM fd failed: {err}");
-            }
-            if rc == 0 {
-                continue;
-            }
-            for ev in self.card.receive_events().context("receive DRM events")? {
-                if matches!(ev, Event::PageFlip(_)) {
-                    return Ok(());
-                }
+                info!(
+                    connector = %self.info.connector_name,
+                    "switched physical output back to SDR via atomic modeset"
+                );
             }
         }
     }
 }
 
-impl Drop for PhysicalDisplay {
+impl Drop for PhysicalOutput {
     fn drop(&mut self) {
-        if let Some(old_blob) = self.hdr_blob_id.take() {
-            let _ = self.card.destroy_property_blob(old_blob);
+        {
+            let _lock = self.gpu.modeset_lock.lock().unwrap();
+            if let Some(old_blob) = self.hdr_blob_id.take() {
+                let _ = self.gpu.card.destroy_property_blob(old_blob);
+            }
+            if let Some(ref saved) = self.saved_crtc {
+                let _ = self.gpu.card.set_crtc(
+                    self.crtc_handle,
+                    saved.framebuffer(),
+                    saved.position(),
+                    &[self.connector_handle],
+                    saved.mode(),
+                );
+            }
+            for (_, fb) in self.fb_cache.drain() {
+                let _ = self.gpu.card.destroy_framebuffer(fb);
+            }
         }
-        if let Some(ref saved) = self.saved_crtc {
-            let _ = self.card.set_crtc(
-                self.crtc_handle,
-                saved.framebuffer(),
-                saved.position(),
-                &[self.connector_handle],
-                saved.mode(),
-            );
-        }
-        for (_, fb) in self.fb_cache.drain() {
-            let _ = self.card.destroy_framebuffer(fb);
-        }
+        self.gpu.unregister_crtc(self.crtc_handle);
     }
 }
 
-fn open_physical_card(cfg: &PhysicalConfig) -> Result<(String, Card)> {
-    if cfg.card != "auto" {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&cfg.card)
-            .with_context(|| format!("open physical DRM card {}", cfg.card))?;
-        return Ok((cfg.card.clone(), Card(file)));
-    }
+pub fn canonical_card_path(path: &str) -> String {
+    fs::canonicalize(path)
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| path.to_string())
+}
 
+pub fn resolve_auto_card_path(cfg: &DisplayConfig) -> Result<String> {
+    if cfg.card != "auto" {
+        return Ok(canonical_card_path(&cfg.card));
+    }
     for idx in 0..16 {
         let path = format!("/dev/dri/card{idx}");
         if !std::path::Path::new(&path).exists() {
@@ -431,7 +693,7 @@ fn open_physical_card(cfg: &PhysicalConfig) -> Result<(String, Card)> {
                         continue;
                     }
                 }
-                return Ok((path, card));
+                return Ok(canonical_card_path(&path));
             }
         }
     }
@@ -441,12 +703,48 @@ fn open_physical_card(cfg: &PhysicalConfig) -> Result<(String, Card)> {
     )
 }
 
+fn open_physical_card_for_probe(cfg: &DisplayConfig) -> Result<(String, Card)> {
+    let path = resolve_auto_card_path(cfg)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open physical DRM card {path}"))?;
+    Ok((path, Card(file)))
+}
+
+pub fn list_connected_connectors(card: &Card) -> Vec<ConnectedConnector> {
+    let Ok(res) = card.resource_handles() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &conn_h in res.connectors() {
+        if let Ok(conn) = card.get_connector(conn_h, true) {
+            if conn.state() != connector::State::Connected {
+                continue;
+            }
+            if matches!(conn.interface(), connector::Interface::Writeback) {
+                continue;
+            }
+            let name = format!("{}-{}", conn.interface().as_str(), conn.interface_id());
+            let (width_mm, height_mm) = conn.size().unwrap_or((0, 0));
+            out.push(ConnectedConnector {
+                name,
+                width_mm,
+                height_mm,
+            });
+        }
+    }
+    out
+}
+
 fn select_connector_and_mode(
     card: &Card,
-    cfg: &PhysicalConfig,
-) -> Result<(connector::Handle, String, crtc::Handle, Mode)> {
+    cfg: &DisplayConfig,
+    reserved_crtcs: &mut HashSet<crtc::Handle>,
+) -> Result<(connector::Handle, String, crtc::Handle, Mode, u32, u32)> {
     let res = card.resource_handles().context("drmModeGetResources")?;
-    let mut used_crtcs: HashSet<crtc::Handle> = HashSet::new();
+    let mut used_crtcs: HashSet<crtc::Handle> = reserved_crtcs.clone();
     for &c_h in res.connectors() {
         if let Ok(c) = card.get_connector(c_h, false) {
             if let Some(enc_h) = c.current_encoder() {
@@ -467,6 +765,9 @@ fn select_connector_and_mode(
         if conn.state() != connector::State::Connected {
             continue;
         }
+        if matches!(conn.interface(), connector::Interface::Writeback) {
+            continue;
+        }
         let name = format!("{}-{}", conn.interface().as_str(), conn.interface_id());
         if cfg.connector != "auto" && cfg.connector != name {
             continue;
@@ -484,33 +785,12 @@ fn select_connector_and_mode(
             }
         };
 
-        let crtc_h = conn
-            .current_encoder()
-            .and_then(|enc_h| card.get_encoder(enc_h).ok())
-            .and_then(|enc| enc.crtc())
-            .or_else(|| {
-                let mut first_compat = None;
-                for &enc_h in conn.encoders() {
-                    let Ok(enc) = card.get_encoder(enc_h) else {
-                        continue;
-                    };
-                    let compat = enc.possible_crtcs();
-                    for candidate in res.filter_crtcs(compat) {
-                        if !used_crtcs.contains(&candidate) {
-                            return Some(candidate);
-                        }
-                        if first_compat.is_none() {
-                            first_compat = Some(candidate);
-                        }
-                    }
-                }
-                first_compat
-            })
-            .or_else(|| res.crtcs().iter().copied().find(|c| !used_crtcs.contains(c)))
-            .or_else(|| res.crtcs().first().copied())
-            .context("no available CRTC for physical connector")?;
+        // Pick a CRTC that is NOT already reserved by another DisplayOutput in our daemon.
+        let crtc_h = pick_crtc_for_connector(card, &res, &conn, reserved_crtcs, &used_crtcs)
+            .with_context(|| format!("no available CRTC for physical connector {name}"))?;
+        let (width_mm, height_mm) = conn.size().unwrap_or((0, 0));
 
-        return Ok((conn_h, name, crtc_h, mode));
+        return Ok((conn_h, name, crtc_h, mode, width_mm, height_mm));
     }
 
     if let Some(err) = last_mode_err {
@@ -525,12 +805,57 @@ fn select_connector_and_mode(
     )
 }
 
+fn pick_crtc_for_connector(
+    card: &Card,
+    res: &drm::control::ResourceHandles,
+    conn: &connector::Info,
+    reserved_crtcs: &HashSet<crtc::Handle>,
+    used_crtcs: &HashSet<crtc::Handle>,
+) -> Option<crtc::Handle> {
+    // 1. Prefer current CRTC if not already reserved by another active output in this daemon.
+    if let Some(enc_h) = conn.current_encoder() {
+        if let Ok(enc) = card.get_encoder(enc_h) {
+            if let Some(crtc_h) = enc.crtc() {
+                if !reserved_crtcs.contains(&crtc_h) {
+                    return Some(crtc_h);
+                }
+            }
+        }
+    }
+
+    // 2. Prefer a compatible CRTC that is completely unused, else compatible & not reserved by us.
+    let mut first_unreserved_compat = None;
+    for &enc_h in conn.encoders() {
+        let Ok(enc) = card.get_encoder(enc_h) else {
+            continue;
+        };
+        let compat = enc.possible_crtcs();
+        for candidate in res.filter_crtcs(compat) {
+            if !used_crtcs.contains(&candidate) {
+                return Some(candidate);
+            }
+            if !reserved_crtcs.contains(&candidate) && first_unreserved_compat.is_none() {
+                first_unreserved_compat = Some(candidate);
+            }
+        }
+    }
+    if first_unreserved_compat.is_some() {
+        return first_unreserved_compat;
+    }
+
+    // 3. Fallback: any CRTC not reserved by us.
+    res.crtcs()
+        .iter()
+        .copied()
+        .find(|c| !used_crtcs.contains(c))
+        .or_else(|| res.crtcs().iter().copied().find(|c| !reserved_crtcs.contains(c)))
+}
+
 fn choose_mode(modes: &[Mode], req_w: u32, req_h: u32, req_hz: u32) -> Result<Mode> {
     if modes.is_empty() {
         bail!("physical connector reported zero display modes");
     }
 
-    // Filter by requested resolution if provided, otherwise use the preferred (or first) mode's resolution.
     let (target_w, target_h) = if req_w > 0 && req_h > 0 {
         (req_w as u16, req_h as u16)
     } else {
@@ -556,7 +881,6 @@ fn choose_mode(modes: &[Mode], req_w: u32, req_h: u32, req_hz: u32) -> Result<Mo
         }
     }
 
-    // Pick highest refresh rate for the target resolution (e.g., 100Hz on HDMI, 140Hz on DP).
     let best = matching
         .into_iter()
         .max_by_key(|m| m.vrefresh())
@@ -570,6 +894,7 @@ fn try_create_surface_and_gles(
     height: u32,
     format: Format,
     ten_bit: bool,
+    cpu_fallback_active: Arc<AtomicBool>,
 ) -> Result<(GbmSurface<()>, GlesCompositor)> {
     let surface = gbm
         .create_surface::<()>(
@@ -587,6 +912,7 @@ fn try_create_surface_and_gles(
             width,
             height,
             ten_bit,
+            cpu_fallback_active,
         )?
     };
     Ok((surface, compositor))
@@ -597,7 +923,6 @@ fn reset_sdr_color_pipeline(
     conn: connector::Handle,
     crtc_h: crtc::Handle,
 ) -> (Option<property::Handle>, Option<property::Handle>) {
-    let _ = card.set_client_capability(drm::ClientCapability::Atomic, true);
     let mut colorspace_prop = None;
     let mut hdr_metadata_prop = None;
 

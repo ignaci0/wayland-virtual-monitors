@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -17,7 +17,10 @@ use gtk4::{
 };
 
 use vmon_core::client::{DaemonStatus, VmonClient};
-use vmon_core::config::{LayoutProfile, VirtualMonitorRect, VmonConfig, MAX_VIRTUAL_OUTPUTS};
+use vmon_core::config::{
+    card_basename, LayoutProfile, VirtualMonitorRect, VmonConfig, MAX_VIRTUAL_OUTPUTS,
+};
+use vmon_core::drm_probe::{enumerate_physical_gpus, PhysicalGpuInfo};
 use vmon_core::ipc::SplitDirection;
 use vmon_core::layout::{
     clamp_to_physical, fill_gaps, format_aspect_ratio, resize_to_aspect, resolve_overlaps,
@@ -28,9 +31,32 @@ use vmon_core::systemd;
 const APP_ID: &str = "io.github.wayland_virtual_monitors.VmonGui";
 
 #[derive(Debug, Clone)]
+struct DisplayItem {
+    id: String,
+    card: String,
+    connector: String,
+    width: u32,
+    height: u32,
+    refresh_hz: u32,
+    passthrough: bool,
+    cpu_fallback_active: bool,
+}
+
+struct SidebarGroup {
+    display: DisplayItem,
+    layouts: Vec<(String, usize, bool, Option<&'static str>)>,
+}
+
+#[derive(Debug, Clone)]
 struct AppState {
     client: VmonClient,
     config_path: PathBuf,
+    selected_display_id: Option<String>,
+    available_displays: Vec<DisplayItem>,
+    physical_gpus: Vec<PhysicalGpuInfo>,
+    cached_config: Option<VmonConfig>,
+    /// Per-display `(active_layout, daemon_layouts_map, ordered_names)` fetched from the daemon.
+    all_daemon_layouts: BTreeMap<String, (String, BTreeMap<String, LayoutProfile>, Vec<String>)>,
     phys_width: u32,
     phys_height: u32,
     phys_refresh_hz: u32,
@@ -55,6 +81,11 @@ impl AppState {
         let mut s = Self {
             client: VmonClient::default(),
             config_path,
+            selected_display_id: None,
+            available_displays: Vec::new(),
+            physical_gpus: Vec::new(),
+            cached_config: None,
+            all_daemon_layouts: BTreeMap::new(),
             phys_width: 3440,
             phys_height: 1440,
             phys_refresh_hz: 100,
@@ -76,86 +107,352 @@ impl AppState {
         s
     }
 
+    fn selected_display_item(&self) -> Option<&DisplayItem> {
+        let sel = self.selected_display_id.as_deref()?;
+        self.available_displays.iter().find(|d| d.id == sel)
+    }
+
+    fn build_sidebar_groups(&self) -> Vec<SidebarGroup> {
+        let daemon_online = self.daemon_status.is_some();
+        let mut groups = Vec::with_capacity(self.available_displays.len());
+
+        for item in &self.available_displays {
+            let is_selected = self.selected_display_id.as_deref() == Some(item.id.as_str());
+            let mut order: Vec<String> = Vec::new();
+            let mut saved_map: BTreeMap<String, LayoutProfile> = BTreeMap::new();
+            let mut daemon_map: BTreeMap<String, LayoutProfile> = BTreeMap::new();
+            let mut merged_map: BTreeMap<String, LayoutProfile> = BTreeMap::new();
+            let mut active_name = String::new();
+
+            if is_selected {
+                order = self.layout_order.clone();
+                saved_map = self.saved_profiles.clone();
+                daemon_map = self.daemon_layouts.clone();
+                merged_map = self.preset_profiles.clone();
+                active_name = self.active_layout.clone();
+            } else {
+                let (pw, ph) = (item.width.max(1), item.height.max(1));
+                if let Some(ref cfg) = self.cached_config {
+                    let cfg_idx = cfg.find_display_index(&item.id).ok().or_else(|| {
+                        let cbase = card_basename(&item.card);
+                        cfg.displays.iter().position(|d| {
+                            let same_card = d.card == item.card
+                                || (cbase.is_some() && card_basename(&d.card) == cbase);
+                            same_card && d.connector == item.connector
+                        })
+                    });
+                    if let Some(idx) = cfg_idx {
+                        let disp = &cfg.displays[idx];
+                        active_name = disp.default_layout.clone();
+                        order = disp.ordered_layout_names();
+                        for (k, v) in &disp.layouts {
+                            let res = v.resolved(pw, ph);
+                            saved_map.insert(k.clone(), res.clone());
+                            merged_map.insert(k.clone(), res);
+                        }
+                    }
+                }
+                if let Some((d_active, d_map, d_order)) = self.all_daemon_layouts.get(&item.id) {
+                    active_name = d_active.clone();
+                    for name in d_order {
+                        if !order.contains(name) {
+                            order.push(name.clone());
+                        }
+                    }
+                    for (k, v) in d_map {
+                        daemon_map.insert(k.clone(), v.clone());
+                        merged_map.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+
+            for name in merged_map.keys() {
+                if !order.contains(name) {
+                    order.push(name.clone());
+                }
+            }
+
+            let layouts = order
+                .iter()
+                .filter_map(|name| {
+                    let prof = merged_map.get(name)?;
+                    let sync_tag = if !daemon_online || systemd::is_root() {
+                        None
+                    } else {
+                        let in_user = saved_map.get(name);
+                        let in_daemon = daemon_map.get(name);
+                        match (in_user, in_daemon) {
+                            (Some(_), None) => Some("User"),
+                            (Some(u), Some(d)) if u.monitors != d.monitors => Some("Unsynced"),
+                            (None, Some(_)) => Some("System"),
+                            _ => None,
+                        }
+                    };
+                    Some((
+                        name.clone(),
+                        prof.monitors.len(),
+                        *name == active_name,
+                        sync_tag,
+                    ))
+                })
+                .collect();
+
+            groups.push(SidebarGroup {
+                display: item.clone(),
+                layouts,
+            });
+        }
+        groups
+    }
+
+    fn set_connector_mode(
+        &mut self,
+        card_path: &str,
+        connector: &str,
+        passthrough: bool,
+    ) -> Result<String, String> {
+        let write_path = if !systemd::is_root() {
+            VmonConfig::user_config_path().unwrap_or_else(|| self.config_path.clone())
+        } else {
+            self.config_path.clone()
+        };
+        let mut cfg = VmonConfig::from_file(&write_path)
+            .or_else(|_| VmonConfig::from_file(&self.config_path))
+            .map_err(|e| format!("failed to read config: {e}"))?;
+
+        let disp = cfg.find_or_insert_display_mut(card_path, connector, None);
+        // Pin explicit card/connector if this replaced an "auto" placeholder.
+        disp.card = card_path.to_string();
+        disp.connector = connector.to_string();
+        if disp.id.is_none() || disp.id.as_deref() == Some("primary") {
+            let base = card_basename(card_path).unwrap_or("card");
+            disp.id = Some(format!("{base}:{connector}"));
+        }
+        disp.passthrough = passthrough;
+        if passthrough {
+            disp.virtual_driver.max_outputs = 1;
+            disp.layouts
+                .entry("fullscreen".to_string())
+                .or_insert_with(|| LayoutProfile {
+                    description: "1:1 passthrough".to_string(),
+                    monitors: vec![VirtualMonitorRect {
+                        name: "main".to_string(),
+                        x: 0,
+                        y: 0,
+                        width: 0,
+                        height: 0,
+                        refresh_hz: 0,
+                    }],
+                });
+            disp.default_layout = "fullscreen".to_string();
+        } else if disp.virtual_driver.max_outputs < 2 {
+            disp.virtual_driver.max_outputs = 4;
+        }
+        let target_id = disp.id.clone();
+
+        cfg.save_to_file(&write_path)
+            .map_err(|e| format!("failed to save config: {e}"))?;
+        self.config_path = write_path;
+        if !passthrough {
+            self.selected_display_id = target_id;
+            self.dirty = false;
+            self.draft_monitors.clear();
+            self.selected_idx = None;
+        }
+        self.refresh_from_daemon();
+        let mode_label = if passthrough {
+            "1:1 passthrough"
+        } else {
+            "active (split)"
+        };
+        Ok(format!(
+            "Set {connector} ({card_path}) to {mode_label} — click Sync to System & restart to apply."
+        ))
+    }
+
     fn refresh_from_daemon(&mut self) {
         let mut errors = Vec::new();
+        self.available_displays.clear();
+        self.all_daemon_layouts.clear();
+        self.physical_gpus = enumerate_physical_gpus();
 
         if let Ok(st) = self.client.status() {
-            self.phys_width = st.physical_width.max(1);
-            self.phys_height = st.physical_height.max(1);
-            self.phys_refresh_hz = st.physical_refresh_hz;
-            self.active_layout = st.active_layout.clone();
-            if !self.dirty {
-                self.editing_layout = st.active_layout.clone();
-                self.draft_monitors = st.outputs.iter().map(|o| o.rect.clone()).collect();
-                self.selected_idx = if self.draft_monitors.is_empty() {
-                    None
-                } else {
-                    Some(
-                        self.selected_idx
-                            .unwrap_or(0)
-                            .min(self.draft_monitors.len() - 1),
-                    )
-                };
+            for d in &st.displays {
+                self.available_displays.push(DisplayItem {
+                    id: d.id.clone(),
+                    card: d.physical_card.clone(),
+                    connector: d.physical_connector.clone(),
+                    width: d.physical_width,
+                    height: d.physical_height,
+                    refresh_hz: d.physical_refresh_hz,
+                    passthrough: d.passthrough,
+                    cpu_fallback_active: d.cpu_fallback_active,
+                });
+            }
+            if self
+                .selected_display_id
+                .as_deref()
+                .map(|id| !self.available_displays.iter().any(|d| d.id == id))
+                .unwrap_or(true)
+            {
+                self.selected_display_id = self.available_displays.first().map(|d| d.id.clone());
+            }
+            let target = self
+                .selected_display_id
+                .as_deref()
+                .and_then(|id| st.displays.iter().find(|d| d.id == id))
+                .or_else(|| st.displays.first());
+            if let Some(d) = target {
+                self.phys_width = d.physical_width.max(1);
+                self.phys_height = d.physical_height.max(1);
+                self.phys_refresh_hz = d.physical_refresh_hz;
+                self.active_layout = d.active_layout.clone();
+                if d.max_outputs > 0 {
+                    self.max_outputs = d.max_outputs.clamp(1, MAX_VIRTUAL_OUTPUTS) as usize;
+                }
+                if !self.dirty {
+                    self.editing_layout = d.active_layout.clone();
+                    self.draft_monitors = d.outputs.iter().map(|o| o.rect.clone()).collect();
+                    self.selected_idx = if self.draft_monitors.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            self.selected_idx
+                                .unwrap_or(0)
+                                .min(self.draft_monitors.len() - 1),
+                        )
+                    };
+                }
             }
             self.daemon_status = Some(st);
         } else {
             self.daemon_status = None;
         }
 
+        self.preset_profiles.clear();
+        self.saved_profiles.clear();
+        self.layout_order.clear();
+
         match VmonConfig::from_file(&self.config_path) {
             Ok(cfg) => {
-                self.max_outputs = (cfg.virtual_driver.max_outputs.clamp(1, MAX_VIRTUAL_OUTPUTS))
-                    as usize;
-                if self.daemon_status.is_none()
-                    && cfg.physical.width > 0
-                    && cfg.physical.height > 0
-                {
-                    self.phys_width = cfg.physical.width;
-                    self.phys_height = cfg.physical.height;
-                }
-                let (pw, ph) = (self.phys_width, self.phys_height);
-                self.preset_profiles = cfg
-                    .layouts
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.resolved(pw, ph)))
-                    .collect();
-                self.saved_profiles = self.preset_profiles.clone();
-                self.layout_order = cfg.ordered_layout_names();
-                if self.draft_monitors.is_empty() {
-                    if let Some(prof) = self.preset_profiles.get(&cfg.default_layout) {
-                        self.active_layout = cfg.default_layout.clone();
-                        self.editing_layout = cfg.default_layout.clone();
-                        self.draft_monitors = prof.monitors.clone();
-                        self.selected_idx = Some(0);
+                if self.available_displays.is_empty() {
+                    for (i, d) in cfg.displays.iter().enumerate() {
+                        self.available_displays.push(DisplayItem {
+                            id: d.effective_id(i),
+                            card: d.card.clone(),
+                            connector: d.connector.clone(),
+                            width: d.width,
+                            height: d.height,
+                            refresh_hz: d.refresh_hz,
+                            passthrough: false,
+                            cpu_fallback_active: false,
+                        });
+                    }
+                    if self.selected_display_id.is_none() {
+                        self.selected_display_id =
+                            self.available_displays.first().map(|d| d.id.clone());
                     }
                 }
+                let cfg_disp_idx = self
+                    .selected_display_id
+                    .as_deref()
+                    .and_then(|sel| cfg.find_display_index(sel).ok())
+                    .or_else(|| {
+                        self.selected_display_item().and_then(|item| {
+                            let cbase = card_basename(&item.card);
+                            cfg.displays.iter().position(|d| {
+                                let same_card = d.card == item.card
+                                    || (cbase.is_some() && card_basename(&d.card) == cbase);
+                                same_card && d.connector == item.connector
+                            })
+                        })
+                    })
+                    .or_else(|| {
+                        (cfg.displays.len() == 1
+                            && cfg.displays[0].card == "auto"
+                            && cfg.displays[0].connector == "auto")
+                            .then_some(0)
+                    });
+
+                if let Some(d_idx) = cfg_disp_idx {
+                    let disp = &cfg.displays[d_idx];
+                    if self.daemon_status.is_none() {
+                        self.max_outputs =
+                            (disp.virtual_driver.max_outputs.clamp(1, MAX_VIRTUAL_OUTPUTS))
+                                as usize;
+                        if disp.width > 0 && disp.height > 0 {
+                            self.phys_width = disp.width;
+                            self.phys_height = disp.height;
+                        }
+                    }
+                    let (pw, ph) = (self.phys_width, self.phys_height);
+                    self.preset_profiles = disp
+                        .layouts
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.resolved(pw, ph)))
+                        .collect();
+                    self.saved_profiles = self.preset_profiles.clone();
+                    self.layout_order = disp.ordered_layout_names();
+                    if self.draft_monitors.is_empty() {
+                        if let Some(prof) = self.preset_profiles.get(&disp.default_layout) {
+                            self.active_layout = disp.default_layout.clone();
+                            self.editing_layout = disp.default_layout.clone();
+                            self.draft_monitors = prof.monitors.clone();
+                            self.selected_idx = Some(0);
+                        }
+                    }
+                }
+                self.cached_config = Some(cfg);
             }
             Err(err) => {
+                self.cached_config = None;
                 errors.push(format!("Config error ({}): {err}", self.config_path.display()));
             }
         }
 
         self.daemon_layouts.clear();
-        match self.client.list_layouts() {
-            Ok((active, layouts)) => {
-                self.active_layout = active;
-                for l in layouts {
-                    if !self.layout_order.contains(&l.name) {
-                        self.layout_order.push(l.name.clone());
+        if self.daemon_status.is_some() {
+            let ids: Vec<String> = self
+                .available_displays
+                .iter()
+                .map(|d| d.id.clone())
+                .collect();
+            for disp_id in ids {
+                match self.client.list_layouts_for(Some(&disp_id)) {
+                    Ok((active, layouts)) => {
+                        let mut dmap = BTreeMap::new();
+                        let mut dorder = Vec::new();
+                        for l in layouts {
+                            dorder.push(l.name.clone());
+                            if !l.monitors.is_empty() {
+                                dmap.insert(
+                                    l.name.clone(),
+                                    LayoutProfile {
+                                        description: l.description,
+                                        monitors: l.monitors,
+                                    },
+                                );
+                            }
+                        }
+                        if self.selected_display_id.as_deref() == Some(disp_id.as_str()) {
+                            self.active_layout = active.clone();
+                            for name in &dorder {
+                                if !self.layout_order.contains(name) {
+                                    self.layout_order.push(name.clone());
+                                }
+                            }
+                            for (k, v) in &dmap {
+                                self.daemon_layouts.insert(k.clone(), v.clone());
+                                self.preset_profiles.insert(k.clone(), v.clone());
+                            }
+                        }
+                        self.all_daemon_layouts.insert(disp_id, (active, dmap, dorder));
                     }
-                    if !l.monitors.is_empty() {
-                        let prof = LayoutProfile {
-                            description: l.description,
-                            monitors: l.monitors,
-                        };
-                        self.daemon_layouts.insert(l.name.clone(), prof.clone());
-                        self.preset_profiles.insert(l.name, prof);
+                    Err(err) => {
+                        if self.selected_display_id.as_deref() == Some(disp_id.as_str()) {
+                            errors.push(format!("list_layouts({disp_id}) failed: {err}"));
+                        }
                     }
-                }
-            }
-            Err(err) => {
-                if self.daemon_status.is_some() {
-                    errors.push(format!("list_layouts failed: {err}"));
                 }
             }
         }
@@ -171,11 +468,6 @@ impl AppState {
                 })
                 .unwrap_or(true)
         };
-        if let Some(ref ds) = self.daemon_status {
-            if ds.max_outputs > 0 {
-                self.max_outputs = ds.max_outputs.clamp(1, MAX_VIRTUAL_OUTPUTS) as usize;
-            }
-        }
         self.last_error = if errors.is_empty() {
             None
         } else {
@@ -248,7 +540,12 @@ impl AppState {
         let mut cfg = VmonConfig::from_file(&write_path)
             .or_else(|_| VmonConfig::from_file(&self.config_path))
             .map_err(|e| format!("failed to read config: {e}"))?;
-        cfg.layout_order = self.layout_order.clone();
+        if let Some(item) = self.selected_display_item().cloned() {
+            let disp = cfg.find_or_insert_display_mut(&item.card, &item.connector, Some(&item.id));
+            disp.layout_order = self.layout_order.clone();
+        } else if let Some(disp) = cfg.displays.first_mut() {
+            disp.layout_order = self.layout_order.clone();
+        }
         cfg.save_to_file(&write_path)
             .map_err(|e| format!("failed to save layout order: {e}"))?;
         self.config_path = write_path.clone();
@@ -664,17 +961,17 @@ fn build_ui(app: &Application) {
     shell.set_hexpand(true);
 
     let sidebar_box = GtkBox::new(Orientation::Vertical, 0);
-    sidebar_box.set_width_request(245);
+    sidebar_box.set_width_request(280);
     sidebar_box.add_css_class("sidebar-pane");
 
-    // Sidebar header: "Layouts" + "+" button
+    // Sidebar header: "Displays" + Up / Down reorder buttons (each display group has its own '+')
     let layouts_hdr = GtkBox::new(Orientation::Horizontal, 6);
     layouts_hdr.set_margin_top(12);
     layouts_hdr.set_margin_bottom(6);
     layouts_hdr.set_margin_start(14);
     layouts_hdr.set_margin_end(10);
 
-    let layouts_hdr_lbl = Label::new(Some("Layouts"));
+    let layouts_hdr_lbl = Label::new(Some("Displays"));
     layouts_hdr_lbl.set_halign(Align::Start);
     layouts_hdr_lbl.set_hexpand(true);
     layouts_hdr_lbl.add_css_class("sidebar-heading");
@@ -682,20 +979,20 @@ fn build_ui(app: &Application) {
 
     let btn_move_up = Button::from_icon_name("go-up-symbolic");
     btn_move_up.add_css_class("flat");
-    btn_move_up.set_tooltip_text(Some("Move selected layout up"));
+    btn_move_up.set_tooltip_text(Some("Move selected layout up within its display"));
 
     let btn_move_down = Button::from_icon_name("go-down-symbolic");
     btn_move_down.add_css_class("flat");
-    btn_move_down.set_tooltip_text(Some("Move selected layout down"));
+    btn_move_down.set_tooltip_text(Some("Move selected layout down within its display"));
 
-    let btn_new_layout = Button::from_icon_name("list-add-symbolic");
-    btn_new_layout.add_css_class("flat");
-    btn_new_layout.set_tooltip_text(Some("Create new layout (starts with a single virtual monitor)"));
     layouts_hdr.append(&layouts_hdr_lbl);
     layouts_hdr.append(&btn_move_up);
     layouts_hdr.append(&btn_move_down);
-    layouts_hdr.append(&btn_new_layout);
     sidebar_box.append(&layouts_hdr);
+
+    // Maps sidebar ListBoxRow widget_name -> (display_id, layout_name)
+    let sidebar_row_map: Rc<RefCell<HashMap<String, (String, String)>>> =
+        Rc::new(RefCell::new(HashMap::new()));
 
     // Scrollable list of layouts in left sidebar
     let layouts_scroll = ScrolledWindow::new();
@@ -1250,14 +1547,41 @@ fn build_ui(app: &Application) {
         let btn_gdm_clear = btn_gdm_clear.clone();
         let layouts_sidebar_list = layouts_sidebar_list.clone();
         let canvas = canvas.clone();
+        let sidebar_row_map = Rc::clone(&sidebar_row_map);
+        let system_sidebar_list_for_add = system_sidebar_list.clone();
+        let stack_for_add = stack.clone();
 
         Rc::new(move || {
             // Snapshot state and release the RefCell borrow before running D-Bus probes
             // or mutating GTK widgets (prevents re-entrant RefCell borrow panics).
-            let (subtitle_text, layout_rows, editing_layout, phys_w, phys_h, selected_mon, draft_count, max_outputs, system_config_synced, daemon_online) = {
+            let (subtitle_text, sidebar_groups, phys_gpus, isolated_cards, selected_display_id, editing_layout, phys_w, phys_h, selected_mon, draft_count, max_outputs, system_config_synced, daemon_online) = {
                 let st = state.borrow();
+                let sidebar_groups = st.build_sidebar_groups();
+                let phys_gpus = st.physical_gpus.clone();
+                let mut isolated_cards: HashSet<String> = HashSet::new();
+                for d in &st.available_displays {
+                    if let Some(b) = card_basename(&d.card) {
+                        isolated_cards.insert(b.to_string());
+                    }
+                }
+                if let Some(ref cfg) = st.cached_config {
+                    for d in &cfg.displays {
+                        if let Some(b) = card_basename(&d.card) {
+                            isolated_cards.insert(b.to_string());
+                        }
+                    }
+                }
                 let subtitle_text = if let Some(ref err) = st.last_error {
                     err.clone()
+                } else if let Some(item) = st.selected_display_item() {
+                    format!(
+                        "{} • {}×{} @ {}Hz • Active: {}",
+                        item.connector,
+                        st.phys_width,
+                        st.phys_height,
+                        st.phys_refresh_hz,
+                        st.active_layout
+                    )
                 } else if let Some(ref ds) = st.daemon_status {
                     format!(
                         "{} • {}×{} @ {}Hz • Active: {}",
@@ -1271,37 +1595,15 @@ fn build_ui(app: &Application) {
                     "Daemon offline (draft mode)".to_string()
                 };
                 let daemon_online = st.daemon_status.is_some();
-                let layout_rows: Vec<(String, usize, bool, Option<&'static str>)> = st
-                    .layout_order
-                    .iter()
-                    .filter_map(|name| {
-                        let prof = st.preset_profiles.get(name)?;
-                        let sync_tag = if !daemon_online || systemd::is_root() {
-                            None
-                        } else {
-                            let in_user = st.saved_profiles.get(name);
-                            let in_daemon = st.daemon_layouts.get(name);
-                            match (in_user, in_daemon) {
-                                (Some(_), None) => Some("User"),
-                                (Some(u), Some(d)) if u.monitors != d.monitors => Some("Unsynced"),
-                                (None, Some(_)) => Some("System"),
-                                _ => None,
-                            }
-                        };
-                        Some((
-                            name.clone(),
-                            prof.monitors.len(),
-                            *name == st.active_layout,
-                            sync_tag,
-                        ))
-                    })
-                    .collect();
                 let selected_mon = st
                     .selected_idx
                     .and_then(|idx| st.draft_monitors.get(idx).cloned());
                 (
                     subtitle_text,
-                    layout_rows,
+                    sidebar_groups,
+                    phys_gpus,
+                    isolated_cards,
+                    st.selected_display_id.clone(),
                     st.editing_layout.clone(),
                     st.phys_width,
                     st.phys_height,
@@ -1431,107 +1733,400 @@ fn build_ui(app: &Application) {
                 }
             }
 
-            // Rebuild layouts list in left sidebar (in custom layout_order, with drag-and-drop)
+            // Rebuild GPU -> connector -> layouts tree in left sidebar
             rebuilding_sidebar.set(true);
             while let Some(child) = layouts_sidebar_list.first_child() {
                 layouts_sidebar_list.remove(&child);
             }
+            sidebar_row_map.borrow_mut().clear();
+
             let mut selected_row: Option<ListBoxRow> = None;
-            for (name, mon_count, is_active, sync_tag) in &layout_rows {
-                let row_box = GtkBox::new(Orientation::Horizontal, 8);
-                row_box.set_margin_top(8);
-                row_box.set_margin_bottom(8);
-                row_box.set_margin_start(10);
-                row_box.set_margin_end(10);
+            let mut row_counter = 0usize;
+            let mut rendered_group_ids: HashSet<String> = HashSet::new();
 
-                row_box.append(&Image::from_icon_name("video-display-symbolic"));
+            // Helper: append one connector group (header + mode toggle + layout rows)
+            let mut render_connector_group =
+                |group: &SidebarGroup, indent_px: i32, rendered: &mut HashSet<String>| {
+                    let disp = &group.display;
+                    rendered.insert(disp.id.clone());
 
-                let text_col = GtkBox::new(Orientation::Vertical, 1);
-                text_col.set_hexpand(true);
-                let name_lbl = Label::new(Some(name));
-                name_lbl.set_halign(Align::Start);
-                name_lbl.add_css_class("row-title");
-                let count_lbl = Label::new(Some(&format!(
-                    "{mon_count} monitor{}",
-                    if *mon_count == 1 { "" } else { "s" }
-                )));
-                count_lbl.set_halign(Align::Start);
-                count_lbl.add_css_class("dim-label");
-                count_lbl.add_css_class("caption");
-                text_col.append(&name_lbl);
-                text_col.append(&count_lbl);
-                row_box.append(&text_col);
+                let hdr_box = GtkBox::new(Orientation::Horizontal, 4);
+                hdr_box.set_margin_top(6);
+                hdr_box.set_margin_bottom(3);
+                hdr_box.set_margin_start(indent_px);
+                hdr_box.set_margin_end(8);
+                hdr_box.add_css_class("sidebar-group-header");
 
-                if let Some(tag) = sync_tag {
-                    let badge = Label::new(Some(tag));
-                    badge.add_css_class(if *tag == "System" {
-                        "system-pill"
-                    } else {
-                        "unsynced-pill"
-                    });
-                    badge.set_valign(Align::Center);
-                    let tip = match *tag {
-                        "User" => "Only in ~/.config/vmon/config.toml (click Sync to System to update /etc/vmon/config.toml)",
-                        "Unsynced" => "Differs from /etc/vmon/config.toml (click Sync to System to update)",
-                        "System" => "Only in /etc/vmon/config.toml",
-                        _ => "",
-                    };
-                    if !tip.is_empty() {
-                        badge.set_tooltip_text(Some(tip));
-                    }
-                    row_box.append(&badge);
+                let hdr_text = GtkBox::new(Orientation::Vertical, 0);
+                hdr_text.set_hexpand(true);
+
+                let title_row = GtkBox::new(Orientation::Horizontal, 5);
+                let conn_lbl = Label::new(Some(&disp.connector));
+                conn_lbl.set_halign(Align::Start);
+                conn_lbl.add_css_class("sidebar-heading");
+                title_row.append(&conn_lbl);
+
+                if disp.passthrough {
+                    let pt = Label::new(Some("1:1"));
+                    pt.add_css_class("system-pill");
+                    pt.set_tooltip_text(Some("1:1 passthrough monitor (not split)"));
+                    title_row.append(&pt);
+                } else {
+                    let act = Label::new(Some("Split"));
+                    act.add_css_class("active-pill");
+                    act.set_tooltip_text(Some("Active connector for virtual monitors"));
+                    title_row.append(&act);
                 }
-
-                if *is_active {
-                    let badge = Label::new(Some("Active"));
-                    badge.add_css_class("active-pill");
-                    badge.set_valign(Align::Center);
-                    row_box.append(&badge);
+                if disp.cpu_fallback_active {
+                    let fb = Label::new(Some("CPU"));
+                    fb.add_css_class("unsynced-pill");
+                    fb.set_tooltip_text(Some("Mixed-vendor multi-GPU linear RAM-copy fallback active"));
+                    title_row.append(&fb);
                 }
+                hdr_text.append(&title_row);
 
-                let row = ListBoxRow::new();
-                row.set_widget_name(name);
-                row.set_child(Some(&row_box));
+                if disp.width > 0 && disp.height > 0 && disp.refresh_hz > 0 {
+                    let meta_lbl = Label::new(Some(&format!(
+                        "{}×{}@{}Hz",
+                        disp.width, disp.height, disp.refresh_hz
+                    )));
+                    meta_lbl.set_halign(Align::Start);
+                    meta_lbl.add_css_class("dim-label");
+                    meta_lbl.add_css_class("caption");
+                    hdr_text.append(&meta_lbl);
+                }
+                hdr_box.append(&hdr_text);
 
-                // Drag source: drag this layout row
-                let drag_src = DragSource::new();
-                drag_src.set_actions(DragAction::MOVE);
-                let drag_name = name.clone();
-                drag_src.connect_prepare(move |_src, _x, _y| {
-                    Some(ContentProvider::for_value(&drag_name.to_value()))
-                });
-                row.add_controller(drag_src);
-
-                // Drop target: drop another layout row onto this row to reorder
-                let drop_tgt = DropTarget::new(glib::Type::STRING, DragAction::MOVE);
-                let target_name = name.clone();
-                let st_drop = Rc::clone(&state);
-                let sync_drop = Rc::clone(&sync_slot_inner);
-                let subtitle_drop = subtitle_lbl.clone();
-                drop_tgt.connect_drop(move |_tgt, val, _x, _y| {
-                    if let Ok(from_name) = val.get::<String>() {
-                        let res = st_drop.borrow_mut().reorder_layout(&from_name, &target_name);
+                // Inline mode switch: promote Passthrough -> Split, or demote Split -> 1:1 Passthrough
+                let toggle_btn = if disp.passthrough {
+                    let b = Button::with_label("Split");
+                    b.add_css_class("pill-btn");
+                    b.set_tooltip_text(Some("Use this connector for virtual monitors"));
+                    b
+                } else {
+                    let b = Button::with_label("1:1");
+                    b.add_css_class("flat");
+                    b.add_css_class("pill-btn");
+                    b.set_tooltip_text(Some("Switch this connector to 1:1 passthrough"));
+                    b
+                };
+                toggle_btn.set_valign(Align::Center);
+                {
+                    let card_p = disp.card.clone();
+                    let conn_n = disp.connector.clone();
+                    let target_pt = !disp.passthrough;
+                    let st_t = Rc::clone(&state);
+                    let sync_t = Rc::clone(&sync_slot_inner);
+                    let sub_t = subtitle_lbl.clone();
+                    toggle_btn.connect_clicked(move |_| {
+                        let res = st_t.borrow_mut().set_connector_mode(&card_p, &conn_n, target_pt);
+                        if let Some(f) = sync_t.borrow().as_ref().cloned() {
+                            f();
+                        }
                         match res {
-                            Ok(true) => {
-                                if let Some(f) = sync_drop.borrow().as_ref().cloned() {
-                                    f();
-                                }
-                                return true;
+                            Ok(msg) => sub_t.set_text(&msg),
+                            Err(e) => sub_t.set_text(&format!("Mode switch failed: {e}")),
+                        }
+                    });
+                }
+                hdr_box.append(&toggle_btn);
+
+                if !disp.passthrough {
+                    let btn_add = Button::from_icon_name("list-add-symbolic");
+                    btn_add.add_css_class("flat");
+                    btn_add.set_valign(Align::Center);
+                    btn_add.set_tooltip_text(Some(&format!(
+                        "Create new layout for {}",
+                        disp.connector
+                    )));
+                    let disp_id = disp.id.clone();
+                    let st_add = Rc::clone(&state);
+                    let sync_add = Rc::clone(&sync_slot_inner);
+                    let sys_list = system_sidebar_list_for_add.clone();
+                    let stack_ref = stack_for_add.clone();
+                    btn_add.connect_clicked(move |_| {
+                        {
+                            let mut st = st_add.borrow_mut();
+                            if st.selected_display_id.as_deref() != Some(disp_id.as_str()) {
+                                st.selected_display_id = Some(disp_id.clone());
+                                st.dirty = false;
+                                st.draft_monitors.clear();
+                                st.selected_idx = None;
+                                st.refresh_from_daemon();
                             }
-                            Ok(false) => {}
-                            Err(e) => {
-                                subtitle_drop.set_text(&format!("Reorder failed: {e}"));
+                            let new_name = st.next_new_layout_name();
+                            let single_mon = VirtualMonitorRect {
+                                name: "main".to_string(),
+                                x: 0,
+                                y: 0,
+                                width: st.phys_width,
+                                height: st.phys_height,
+                                refresh_hz: 0,
+                            };
+                            let prof = LayoutProfile {
+                                description: "Custom layout".to_string(),
+                                monitors: vec![single_mon.clone()],
+                            };
+                            st.preset_profiles.insert(new_name.clone(), prof);
+                            st.layout_order.push(new_name.clone());
+                            st.editing_layout = new_name;
+                            st.draft_monitors = vec![single_mon];
+                            st.selected_idx = Some(0);
+                            st.dirty = true;
+                        }
+                        sys_list.unselect_all();
+                        stack_ref.set_visible_child_name("displays");
+                        if let Some(f) = sync_add.borrow().as_ref().cloned() {
+                            f();
+                        }
+                    });
+                    hdr_box.append(&btn_add);
+                }
+
+                let hdr_row = ListBoxRow::new();
+                hdr_row.set_selectable(false);
+                hdr_row.set_activatable(false);
+                hdr_row.set_child(Some(&hdr_box));
+                layouts_sidebar_list.append(&hdr_row);
+
+                // Layout rows strictly under this connector
+                for (name, mon_count, is_active, sync_tag) in &group.layouts {
+                    let row_box = GtkBox::new(Orientation::Horizontal, 8);
+                    row_box.set_margin_top(6);
+                    row_box.set_margin_bottom(6);
+                    row_box.set_margin_start(indent_px + 12);
+                    row_box.set_margin_end(10);
+
+                    row_box.append(&Image::from_icon_name("video-display-symbolic"));
+
+                    let text_col = GtkBox::new(Orientation::Vertical, 1);
+                    text_col.set_hexpand(true);
+                    let name_lbl = Label::new(Some(name));
+                    name_lbl.set_halign(Align::Start);
+                    name_lbl.add_css_class("row-title");
+                    let count_lbl = Label::new(Some(&format!(
+                        "{mon_count} monitor{}",
+                        if *mon_count == 1 { "" } else { "s" }
+                    )));
+                    count_lbl.set_halign(Align::Start);
+                    count_lbl.add_css_class("dim-label");
+                    count_lbl.add_css_class("caption");
+                    text_col.append(&name_lbl);
+                    text_col.append(&count_lbl);
+                    row_box.append(&text_col);
+
+                    if let Some(tag) = sync_tag {
+                        let badge = Label::new(Some(tag));
+                        badge.add_css_class(if *tag == "System" {
+                            "system-pill"
+                        } else {
+                            "unsynced-pill"
+                        });
+                        badge.set_valign(Align::Center);
+                        row_box.append(&badge);
+                    }
+
+                    if *is_active {
+                        let badge = Label::new(Some("Active"));
+                        badge.add_css_class("active-pill");
+                        badge.set_valign(Align::Center);
+                        row_box.append(&badge);
+                    }
+
+                    let row_key = format!("lrow-{row_counter}");
+                    row_counter += 1;
+                    sidebar_row_map
+                        .borrow_mut()
+                        .insert(row_key.clone(), (disp.id.clone(), name.clone()));
+
+                    let row = ListBoxRow::new();
+                    row.set_widget_name(&row_key);
+                    row.set_child(Some(&row_box));
+
+                    let drag_src = DragSource::new();
+                    drag_src.set_actions(DragAction::MOVE);
+                    let drag_payload = format!("{}\x1f{}", disp.id, name);
+                    drag_src.connect_prepare(move |_src, _x, _y| {
+                        Some(ContentProvider::for_value(&drag_payload.to_value()))
+                    });
+                    row.add_controller(drag_src);
+
+                    let drop_tgt = DropTarget::new(glib::Type::STRING, DragAction::MOVE);
+                    let target_disp = disp.id.clone();
+                    let target_name = name.clone();
+                    let st_drop = Rc::clone(&state);
+                    let sync_drop = Rc::clone(&sync_slot_inner);
+                    let subtitle_drop = subtitle_lbl.clone();
+                    drop_tgt.connect_drop(move |_tgt, val, _x, _y| {
+                        if let Ok(payload) = val.get::<String>() {
+                            if let Some((from_disp, from_name)) = payload.split_once('\x1f') {
+                                if from_disp != target_disp {
+                                    return false;
+                                }
+                                let res = {
+                                    let mut st = st_drop.borrow_mut();
+                                    if st.selected_display_id.as_deref() != Some(from_disp) {
+                                        st.selected_display_id = Some(from_disp.to_string());
+                                        st.dirty = false;
+                                        st.draft_monitors.clear();
+                                        st.selected_idx = None;
+                                        st.refresh_from_daemon();
+                                    }
+                                    st.reorder_layout(from_name, &target_name)
+                                };
+                                match res {
+                                    Ok(true) => {
+                                        if let Some(f) = sync_drop.borrow().as_ref().cloned() {
+                                            f();
+                                        }
+                                        return true;
+                                    }
+                                    Ok(false) => {}
+                                    Err(e) => {
+                                        subtitle_drop.set_text(&format!("Reorder failed: {e}"));
+                                    }
+                                }
                             }
                         }
+                        false
+                    });
+                    row.add_controller(drop_tgt);
+
+                    layouts_sidebar_list.append(&row);
+
+                    if selected_display_id.as_deref() == Some(disp.id.as_str())
+                        && *name == editing_layout
+                    {
+                        selected_row = Some(row);
                     }
-                    false
-                });
-                row.add_controller(drop_tgt);
+                }
+            };
 
-                layouts_sidebar_list.append(&row);
+            if phys_gpus.is_empty() {
+                for group in &sidebar_groups {
+                    render_connector_group(group, 12, &mut rendered_group_ids);
+                }
+            } else {
+                for (gpu_idx, gpu) in phys_gpus.iter().enumerate() {
+                    let is_isolated = isolated_cards.contains(&gpu.card_name);
 
-                if *name == editing_layout {
-                    selected_row = Some(row);
+                    // Non-selectable GPU card header (shows BOTH dGPU and iGPU, even if idle!)
+                    let gpu_box = GtkBox::new(Orientation::Horizontal, 6);
+                    gpu_box.set_margin_top(if gpu_idx == 0 { 4 } else { 14 });
+                    gpu_box.set_margin_bottom(2);
+                    gpu_box.set_margin_start(10);
+                    gpu_box.set_margin_end(8);
+
+                    let gpu_lbl = Label::new(Some(&format!("{} · {}", gpu.card_name, gpu.label)));
+                    gpu_lbl.set_halign(Align::Start);
+                    gpu_lbl.set_hexpand(true);
+                    gpu_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                    gpu_lbl.add_css_class("caption");
+                    gpu_lbl.add_css_class("dim-label");
+                    gpu_box.append(&gpu_lbl);
+
+                    let state_pill = Label::new(Some(if is_isolated {
+                        "Isolated"
+                    } else {
+                        "Native"
+                    }));
+                    state_pill.add_css_class("system-pill");
+                    gpu_box.append(&state_pill);
+
+                    let gpu_row = ListBoxRow::new();
+                    gpu_row.set_selectable(false);
+                    gpu_row.set_activatable(false);
+                    gpu_row.set_child(Some(&gpu_box));
+                    layouts_sidebar_list.append(&gpu_row);
+
+                    let mut disconnected_names = Vec::new();
+                    for conn in &gpu.connectors {
+                        if !conn.connected {
+                            disconnected_names.push(conn.name.as_str());
+                            continue;
+                        }
+                        if let Some(group) = sidebar_groups.iter().find(|g| {
+                            card_basename(&g.display.card) == Some(gpu.card_name.as_str())
+                                && g.display.connector == conn.name
+                        }) {
+                            render_connector_group(group, 14, &mut rendered_group_ids);
+                        } else {
+                            // Connected monitor on an unisolated (Native) GPU — let user opt it in!
+                            let nbox = GtkBox::new(Orientation::Horizontal, 6);
+                            nbox.set_margin_top(5);
+                            nbox.set_margin_bottom(5);
+                            nbox.set_margin_start(14);
+                            nbox.set_margin_end(8);
+
+                            let clbl = Label::new(Some(&conn.name));
+                            clbl.set_halign(Align::Start);
+                            clbl.set_hexpand(true);
+                            clbl.add_css_class("row-title");
+                            nbox.append(&clbl);
+
+                            let npill = Label::new(Some("Native"));
+                            npill.add_css_class("system-pill");
+                            nbox.append(&npill);
+
+                            let use_btn = Button::with_label("Split");
+                            use_btn.add_css_class("pill-btn");
+                            use_btn.set_tooltip_text(Some(&format!(
+                                "Isolate {} and use {} for virtual monitors",
+                                gpu.card_name, conn.name
+                            )));
+                            let card_p = gpu.card_path.clone();
+                            let conn_n = conn.name.clone();
+                            let st_n = Rc::clone(&state);
+                            let sync_n = Rc::clone(&sync_slot_inner);
+                            let sub_n = subtitle_lbl.clone();
+                            use_btn.connect_clicked(move |_| {
+                                let res = st_n.borrow_mut().set_connector_mode(&card_p, &conn_n, false);
+                                if let Some(f) = sync_n.borrow().as_ref().cloned() {
+                                    f();
+                                }
+                                match res {
+                                    Ok(msg) => sub_n.set_text(&msg),
+                                    Err(e) => sub_n.set_text(&format!("Failed: {e}")),
+                                }
+                            });
+                            nbox.append(&use_btn);
+
+                            let nrow = ListBoxRow::new();
+                            nrow.set_selectable(false);
+                            nrow.set_activatable(false);
+                            nrow.set_child(Some(&nbox));
+                            layouts_sidebar_list.append(&nrow);
+                        }
+                    }
+
+                    if !disconnected_names.is_empty() {
+                        let dbox = GtkBox::new(Orientation::Horizontal, 0);
+                        dbox.set_margin_top(2);
+                        dbox.set_margin_bottom(4);
+                        dbox.set_margin_start(14);
+                        dbox.set_margin_end(10);
+                        let dlbl = Label::new(Some(&format!(
+                            "{} disconnected",
+                            disconnected_names.join(", ")
+                        )));
+                        dlbl.set_halign(Align::Start);
+                        dlbl.set_wrap(true);
+                        dlbl.add_css_class("dim-label");
+                        dlbl.add_css_class("caption");
+                        dbox.append(&dlbl);
+                        let drow = ListBoxRow::new();
+                        drow.set_selectable(false);
+                        drow.set_activatable(false);
+                        drow.set_child(Some(&dbox));
+                        layouts_sidebar_list.append(&drow);
+                    }
+                }
+
+                // Append any configured display group that wasn't matched to a sysfs GPU (e.g. "auto" offline)
+                for group in &sidebar_groups {
+                    if !rendered_group_ids.contains(&group.display.id) {
+                        render_connector_group(group, 14, &mut rendered_group_ids);
+                    }
                 }
             }
             if let Some(row) = selected_row {
@@ -1543,6 +2138,11 @@ fn build_ui(app: &Application) {
             let mut snap_state = AppState {
                 client: VmonClient::default(),
                 config_path: PathBuf::new(),
+                selected_display_id: None,
+                available_displays: Vec::new(),
+                physical_gpus: Vec::new(),
+                cached_config: None,
+                all_daemon_layouts: BTreeMap::new(),
                 phys_width: phys_w,
                 phys_height: phys_h,
                 phys_refresh_hz: 0,
@@ -1598,15 +2198,17 @@ fn build_ui(app: &Application) {
         });
     }
 
-    // Sidebar: selecting a layout opens its Display Arrangement editor on the right
+    // Sidebar: selecting a layout (under any display group) switches to that display & layout
     {
         let state = Rc::clone(&state);
+        let sync_ui = Rc::clone(&sync_ui);
         let rebuilding_sidebar = Rc::clone(&rebuilding_sidebar);
         let populate_inspector = Rc::clone(&populate_inspector);
         let update_output_limit_buttons = Rc::clone(&update_output_limit_buttons);
         let system_sidebar_list = system_sidebar_list.clone();
         let stack = stack.clone();
         let canvas = canvas.clone();
+        let sidebar_row_map = Rc::clone(&sidebar_row_map);
         layouts_sidebar_list.connect_row_selected(move |_list, maybe_row| {
             if rebuilding_sidebar.get() {
                 return;
@@ -1614,27 +2216,46 @@ fn build_ui(app: &Application) {
             let Some(row) = maybe_row else {
                 return;
             };
+            let key = row.widget_name().to_string();
+            let Some((disp_id, name)) = sidebar_row_map.borrow().get(&key).cloned() else {
+                return;
+            };
             system_sidebar_list.unselect_all();
-            let name = row.widget_name().to_string();
-            let mut st = state.borrow_mut();
-            if let Some(prof) = st.preset_profiles.get(&name).cloned() {
-                st.editing_layout = name;
-                st.draft_monitors = prof.monitors;
-                st.selected_idx = if st.draft_monitors.is_empty() {
-                    None
-                } else {
-                    Some(0)
-                };
-                st.dirty = st
-                    .saved_profiles
-                    .get(&st.editing_layout)
-                    .map(|saved| saved.monitors != st.draft_monitors)
-                    .unwrap_or(true);
-                populate_inspector(&st);
-                update_output_limit_buttons(st.draft_monitors.len(), st.max_outputs);
-                canvas.queue_draw();
-            }
+            let switched_display = {
+                let mut st = state.borrow_mut();
+                let different_display = st.selected_display_id.as_deref() != Some(disp_id.as_str());
+                if different_display {
+                    st.selected_display_id = Some(disp_id);
+                    st.dirty = false;
+                    st.draft_monitors.clear();
+                    st.selected_idx = None;
+                    st.refresh_from_daemon();
+                }
+                if let Some(prof) = st.preset_profiles.get(&name).cloned() {
+                    st.editing_layout = name;
+                    st.draft_monitors = prof.monitors;
+                    st.selected_idx = if st.draft_monitors.is_empty() {
+                        None
+                    } else {
+                        Some(0)
+                    };
+                    st.dirty = st
+                        .saved_profiles
+                        .get(&st.editing_layout)
+                        .map(|saved| saved.monitors != st.draft_monitors)
+                        .unwrap_or(true);
+                    if !different_display {
+                        populate_inspector(&st);
+                        update_output_limit_buttons(st.draft_monitors.len(), st.max_outputs);
+                        canvas.queue_draw();
+                    }
+                }
+                different_display
+            };
             stack.set_visible_child_name("displays");
+            if switched_display {
+                sync_ui();
+            }
         });
     }
 
@@ -1651,41 +2272,6 @@ fn build_ui(app: &Application) {
             layouts_sidebar_list.unselect_all();
             rebuilding_sidebar.set(false);
             stack.set_visible_child_name("system");
-        });
-    }
-
-    // Sidebar "+" button: create a brand-new layout starting with a single full-screen virtual monitor
-    {
-        let state = Rc::clone(&state);
-        let sync_ui = Rc::clone(&sync_ui);
-        let system_sidebar_list = system_sidebar_list.clone();
-        let stack = stack.clone();
-        btn_new_layout.connect_clicked(move |_| {
-            {
-                let mut st = state.borrow_mut();
-                let new_name = st.next_new_layout_name();
-                let single_mon = VirtualMonitorRect {
-                    name: "main".to_string(),
-                    x: 0,
-                    y: 0,
-                    width: st.phys_width,
-                    height: st.phys_height,
-                    refresh_hz: 0,
-                };
-                let prof = LayoutProfile {
-                    description: "Custom layout".to_string(),
-                    monitors: vec![single_mon.clone()],
-                };
-                st.preset_profiles.insert(new_name.clone(), prof);
-                st.layout_order.push(new_name.clone());
-                st.editing_layout = new_name;
-                st.draft_monitors = vec![single_mon];
-                st.selected_idx = Some(0);
-                st.dirty = true;
-            }
-            system_sidebar_list.unselect_all();
-            stack.set_visible_child_name("displays");
-            sync_ui();
         });
     }
 
@@ -2217,29 +2803,43 @@ fn build_ui(app: &Application) {
                 .or_else(|_| VmonConfig::from_file(&read_path));
             match base_cfg {
                 Ok(mut cfg) => {
-                    if old_name != new_name {
-                        cfg.layouts.remove(&old_name);
-                        if cfg.default_layout == old_name {
-                            cfg.default_layout = new_name.clone();
-                        }
-                    }
+                    let target_item = state.borrow().selected_display_item().cloned();
+                    let order = state.borrow().layout_order.clone();
                     let saved_prof = LayoutProfile {
                         description: format!("{} monitors", monitors.len()),
                         monitors: monitors.clone(),
                     };
-                    cfg.layouts.insert(new_name.clone(), saved_prof.clone());
-                    let mut order = state.borrow().layout_order.clone();
+                    let mut final_order = order;
                     if old_name != new_name {
-                        for item in &mut order {
+                        for item in &mut final_order {
                             if *item == old_name {
                                 *item = new_name.clone();
                             }
                         }
                     }
-                    if !order.contains(&new_name) {
-                        order.push(new_name.clone());
+                    if !final_order.contains(&new_name) {
+                        final_order.push(new_name.clone());
                     }
-                    cfg.layout_order = order.clone();
+                    {
+                        let disp = if let Some(ref item) = target_item {
+                            cfg.find_or_insert_display_mut(
+                                &item.card,
+                                &item.connector,
+                                Some(&item.id),
+                            )
+                        } else {
+                            cfg.displays.first_mut().expect("validated non-empty displays")
+                        };
+                        if old_name != new_name {
+                            disp.layouts.remove(&old_name);
+                            if disp.default_layout == old_name {
+                                disp.default_layout = new_name.clone();
+                            }
+                        }
+                        disp.layouts.insert(new_name.clone(), saved_prof.clone());
+                        disp.layout_order = final_order.clone();
+                    }
+                    let order = final_order;
                     match cfg.save_to_file(&write_path) {
                         Ok(()) => {
                             let is_sys_write = write_path == Path::new(systemd::SYSTEM_CONFIG_PATH);
@@ -2332,22 +2932,33 @@ fn build_ui(app: &Application) {
                     return;
                 }
             };
-            if cfg.layouts.contains_key(&target_name) {
-                if target_name == cfg.default_layout {
-                    // Promote another remaining layout to default_layout if deleting the default
-                    if let Some(next_def) = cfg
-                        .ordered_layout_names()
-                        .into_iter()
-                        .find(|n| n != &target_name)
-                    {
-                        cfg.default_layout = next_def;
-                    } else {
-                        subtitle_lbl.set_text("Cannot delete the last remaining layout.");
-                        return;
+            let target_item = state.borrow().selected_display_item().cloned();
+            let disp_idx = target_item
+                .as_ref()
+                .and_then(|item| cfg.find_display_index(&item.id).ok())
+                .or_else(|| (cfg.displays.len() == 1).then_some(0));
+            let mut deleted_on_disk = false;
+            if let Some(d_idx) = disp_idx {
+                let disp = &mut cfg.displays[d_idx];
+                if disp.layouts.contains_key(&target_name) {
+                    if target_name == disp.default_layout {
+                        if let Some(next_def) = disp
+                            .ordered_layout_names()
+                            .into_iter()
+                            .find(|n| n != &target_name)
+                        {
+                            disp.default_layout = next_def;
+                        } else {
+                            subtitle_lbl.set_text("Cannot delete the last remaining layout.");
+                            return;
+                        }
                     }
+                    disp.layouts.remove(&target_name);
+                    disp.layout_order.retain(|n| n != &target_name);
+                    deleted_on_disk = true;
                 }
-                cfg.layouts.remove(&target_name);
-                cfg.layout_order.retain(|n| n != &target_name);
+            }
+            if deleted_on_disk {
                 if let Err(e) = cfg.save_to_file(&write_path) {
                     subtitle_lbl.set_text(&format!("Delete failed: {e}"));
                     return;
@@ -2467,7 +3078,7 @@ fn build_ui(app: &Application) {
         let sync_ui = Rc::clone(&sync_ui);
         let subtitle_lbl = subtitle_lbl.clone();
         btn_apply_live.connect_clicked(move |_| {
-            let (client, layout_name, monitors, is_dirty, matches_daemon, max_outputs) = {
+            let (client, disp_id, layout_name, monitors, is_dirty, matches_daemon, max_outputs) = {
                 let st = state.borrow();
                 let matches_daemon = st
                     .daemon_layouts
@@ -2476,6 +3087,7 @@ fn build_ui(app: &Application) {
                     .unwrap_or(false);
                 (
                     st.client.clone(),
+                    st.selected_display_id.clone(),
                     st.editing_layout.clone(),
                     st.draft_monitors.clone(),
                     st.dirty,
@@ -2496,9 +3108,9 @@ fn build_ui(app: &Application) {
             }
             let used_user_fallback = is_dirty || !matches_daemon;
             let res = if !used_user_fallback {
-                client.set_layout(&layout_name)
+                client.set_layout_for(&layout_name, disp_id.as_deref())
             } else {
-                client.apply_named_custom(&layout_name, monitors.clone())
+                client.apply_custom_for(monitors.clone(), Some(&layout_name), disp_id.as_deref())
             };
             match res {
                 Ok(_) => {
@@ -2922,6 +3534,9 @@ fn install_css() {
         list.boxed-list {
             border-radius: 12px;
             border: 1px solid alpha(currentColor, 0.14);
+        }
+        .sidebar-group-header {
+            padding-top: 2px;
         }
         .sidebar-pane {
             background-color: alpha(currentColor, 0.03);

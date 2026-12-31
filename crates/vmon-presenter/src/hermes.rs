@@ -10,8 +10,8 @@ use anyhow::{bail, Context, Result};
 use tracing::{debug, info, warn};
 
 use vmon_core::config::{
-    is_clean_single_line, is_valid_configfs_group, LayoutProfile, VirtualDriverConfig,
-    VirtualMonitorRect,
+    is_valid_configfs_group, is_valid_monitor_name, is_valid_output_prefix, LayoutProfile,
+    VirtualDriverConfig, VirtualMonitorRect,
 };
 use vmon_core::hermes_uapi::*;
 
@@ -116,9 +116,11 @@ pub struct HermesBackend {
 impl HermesBackend {
     pub fn init(
         driver_cfg: &VirtualDriverConfig,
+        physical_size_mm: Option<(u32, u32)>,
         dirty_signal: Arc<(Mutex<bool>, Condvar)>,
     ) -> Result<Self> {
-        let (card_node, render_node, configfs_cleanup) = ensure_hermes_device(driver_cfg)?;
+        let (card_node, render_node, configfs_cleanup) =
+            ensure_hermes_device(driver_cfg, physical_size_mm)?;
         info!(
             card = %card_node,
             render_node = %render_node,
@@ -682,30 +684,47 @@ fn notify_dirty(signal: &Arc<(Mutex<bool>, Condvar)>) {
     }
 }
 
-fn ensure_hermes_device(cfg: &VirtualDriverConfig) -> Result<(String, String, Option<ConfigfsCleanup>)> {
+fn ensure_hermes_device(
+    cfg: &VirtualDriverConfig,
+    physical_size_mm: Option<(u32, u32)>,
+) -> Result<(String, String, Option<ConfigfsCleanup>)> {
     if !is_valid_configfs_group(&cfg.configfs_group) {
         bail!(
             "invalid configfs_group '{}': must be a single normal path component",
             cfg.configfs_group
         );
     }
-    if !is_clean_single_line(&cfg.monitor_name) {
-        bail!("invalid monitor_name: must be non-empty, <= 64 bytes, and single-line");
+    if !is_valid_monitor_name(&cfg.monitor_name) {
+        bail!(
+            "invalid monitor_name '{}': must be 1..=12 printable ASCII characters",
+            cfg.monitor_name
+        );
     }
-    if !is_clean_single_line(&cfg.output_prefix) {
-        bail!("invalid output_prefix: must be non-empty, <= 64 bytes, and single-line");
+    if !is_valid_output_prefix(&cfg.output_prefix) {
+        bail!(
+            "invalid output_prefix '{}': must be 1..=20 ASCII letters, digits, '-' or '_'",
+            cfg.output_prefix
+        );
     }
+
+    let (want_w_mm, want_h_mm) = match physical_size_mm {
+        Some((w, h)) if cfg.auto_physical_mm && w > 0 && h > 0 => (w.min(2550), h.min(2550)),
+        _ => (0, 0),
+    };
 
     let configfs_root = Path::new(CONFIGFS_ROOT);
     if configfs_root.exists() {
         let group_dir = configfs_root.join(&cfg.configfs_group);
         let created_by_us = if group_dir.exists() {
-            // Reuse existing live group only if its key attributes (hdr_enable, outputs) match.
             let enabled = fs::read_to_string(group_dir.join("enabled")).unwrap_or_default();
             let cur_hdr = fs::read_to_string(group_dir.join("hdr_enable")).unwrap_or_default();
             let cur_out = fs::read_to_string(group_dir.join("outputs")).unwrap_or_default();
             let cur_min_w = fs::read_to_string(group_dir.join("min_width")).unwrap_or_default();
             let cur_min_h = fs::read_to_string(group_dir.join("min_height")).unwrap_or_default();
+            let cur_w_mm =
+                fs::read_to_string(group_dir.join("physical_width_mm")).unwrap_or_default();
+            let cur_h_mm =
+                fs::read_to_string(group_dir.join("physical_height_mm")).unwrap_or_default();
             let want_hdr = if cfg.hdr_enable { "1" } else { "0" };
             let want_out = cfg.max_outputs.to_string();
             if enabled.trim() == "1"
@@ -713,6 +732,8 @@ fn ensure_hermes_device(cfg: &VirtualDriverConfig) -> Result<(String, String, Op
                 && cur_out.trim() == want_out
                 && cur_min_w.trim() == "64"
                 && cur_min_h.trim() == "64"
+                && cur_w_mm.trim() == want_w_mm.to_string()
+                && cur_h_mm.trim() == want_h_mm.to_string()
             {
                 let card = fs::read_to_string(group_dir.join("card"))?.trim().to_string();
                 let render = fs::read_to_string(group_dir.join("render_node"))?
@@ -721,7 +742,10 @@ fn ensure_hermes_device(cfg: &VirtualDriverConfig) -> Result<(String, String, Op
                 return Ok((format!("/dev/dri/{card}"), format!("/dev/dri/{render}"), None));
             }
             if enabled.trim() == "1" {
-                info!("reconfiguring existing Hermes-KMS configfs group to apply updated attributes");
+                info!(
+                    group = %cfg.configfs_group,
+                    "reconfiguring existing Hermes-KMS configfs group to apply updated attributes"
+                );
                 fs::write(group_dir.join("enabled"), "0\n")
                     .context("disable existing Hermes-KMS configfs card for reconfiguration")?;
             }
@@ -737,6 +761,10 @@ fn ensure_hermes_device(cfg: &VirtualDriverConfig) -> Result<(String, String, Op
             .context("write configfs outputs")?;
         let _ = fs::write(group_dir.join("min_width"), "64\n");
         let _ = fs::write(group_dir.join("min_height"), "64\n");
+        // Use auto-allocated EDID serials to avoid FNV-1a hash collisions across multiple cards.
+        let _ = fs::write(group_dir.join("serial_base"), "0\n");
+        let _ = fs::write(group_dir.join("physical_width_mm"), format!("{want_w_mm}\n"));
+        let _ = fs::write(group_dir.join("physical_height_mm"), format!("{want_h_mm}\n"));
         fs::write(group_dir.join("monitor_name"), format!("{}\n", cfg.monitor_name))
             .context("write configfs monitor_name")?;
         fs::write(group_dir.join("output_prefix"), format!("{}\n", cfg.output_prefix))

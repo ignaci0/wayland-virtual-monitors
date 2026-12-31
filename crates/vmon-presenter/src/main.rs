@@ -2,29 +2,35 @@ mod gles;
 mod hermes;
 mod physical;
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use vmon_core::config::{
-    is_clean_single_line, LayoutProfile, VirtualMonitorRect, VmonConfig, MAX_VIRTUAL_OUTPUTS,
+    card_basename, is_clean_single_line, DisplayConfig, LayoutProfile, VirtualMonitorRect,
+    VmonConfig, MAX_VIRTUAL_OUTPUTS,
 };
 use vmon_core::ipc::{
-    read_message, write_message, IpcRequest, IpcResponse, LayoutSummary, OutputStatus,
+    read_message, write_message, DisplayStatus, IpcRequest, IpcResponse, LayoutSummary,
+    OutputStatus,
 };
 use vmon_core::layout::split_monitor_in_list;
 
 use crate::hermes::HermesBackend;
-use crate::physical::PhysicalDisplay;
+use crate::physical::{
+    canonical_card_path, resolve_auto_card_path, GpuDevice, PhysicalInfo, PhysicalOutput,
+    PhysicalOutputReservation,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -36,22 +42,516 @@ struct Args {
     #[arg(short, long, default_value = "/etc/vmon/config.toml")]
     config: PathBuf,
 
-    /// Optional initial layout override
+    /// Optional initial layout override (applies to the primary/only display)
     #[arg(short, long)]
     layout: Option<String>,
 
-    /// Probe physical display and validate config without taking DRM master
+    /// Probe physical displays and validate config without taking DRM master
     #[arg(long)]
     dry_run: bool,
 }
 
-struct RuntimeState {
+struct DisplayRuntime {
+    id: String,
+    config: DisplayConfig,
+    passthrough: bool,
+    active_layout: String,
+    phys_info: PhysicalInfo,
+    hermes: Arc<Mutex<HermesBackend>>,
+    running: Arc<AtomicBool>,
+    dirty_signal: Arc<(Mutex<bool>, Condvar)>,
+    presents_total: Arc<AtomicU64>,
+    cpu_fallback_active: Arc<AtomicBool>,
+    present_thread: Option<JoinHandle<()>>,
+}
+
+impl DisplayRuntime {
+    fn status(&self) -> DisplayStatus {
+        let (hermes_card, hermes_render_node, max_outputs, outputs) =
+            if let Ok(hermes) = self.hermes.lock() {
+                let outs = hermes
+                    .slots
+                    .iter()
+                    .map(|s| OutputStatus {
+                        index: s.index,
+                        name: s.rect.name.clone(),
+                        rect: s.rect.clone(),
+                        active_frames: s.frame_count.load(Ordering::Relaxed),
+                        cursor_visible: s.cursor_visible.load(Ordering::Relaxed),
+                    })
+                    .collect();
+                (
+                    hermes.card_node.clone(),
+                    hermes.render_node.clone(),
+                    effective_max_outputs(&hermes, &self.config),
+                    outs,
+                )
+            } else {
+                (String::new(), String::new(), 0, Vec::new())
+            };
+
+        DisplayStatus {
+            id: self.id.clone(),
+            physical_card: self.phys_info.card_path.clone(),
+            physical_connector: self.phys_info.connector_name.clone(),
+            physical_width: self.phys_info.width,
+            physical_height: self.phys_info.height,
+            physical_refresh_hz: self.phys_info.refresh_hz,
+            active_layout: self.active_layout.clone(),
+            hermes_card,
+            hermes_render_node,
+            presents_total: self.presents_total.load(Ordering::Relaxed),
+            max_outputs,
+            passthrough: self.passthrough,
+            cpu_fallback_active: self.cpu_fallback_active.load(Ordering::Relaxed),
+            outputs,
+        }
+    }
+
+    fn stop(mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        let (lock, cvar) = &*self.dirty_signal;
+        if let Ok(mut d) = lock.lock() {
+            *d = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.present_thread.take() {
+            let _ = handle.join();
+        }
+        // `hermes` drops here, stopping capture workers & removing its configfs card.
+    }
+}
+
+struct DaemonState {
     config_path: PathBuf,
     config: VmonConfig,
-    active_layout: String,
-    hermes: HermesBackend,
-    phys_info: physical::PhysicalInfo,
-    presents_total: Arc<AtomicU64>,
+    gpus: HashMap<String, Arc<GpuDevice>>,
+    displays: BTreeMap<String, DisplayRuntime>,
+    display_order: Vec<String>,
+}
+
+impl DaemonState {
+    fn find_display_key(&self, selector: Option<&str>) -> Result<String> {
+        let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
+            return self
+                .display_order
+                .first()
+                .cloned()
+                .context("no active physical displays");
+        };
+        if self.displays.contains_key(sel) {
+            return Ok(sel.to_string());
+        }
+        for key in &self.display_order {
+            let Some(disp) = self.displays.get(key) else {
+                continue;
+            };
+            if format!("{}:{}", disp.phys_info.card_path, disp.phys_info.connector_name) == sel {
+                return Ok(key.clone());
+            }
+            if let Some(base) = card_basename(&disp.phys_info.card_path) {
+                if format!("{base}:{}", disp.phys_info.connector_name) == sel {
+                    return Ok(key.clone());
+                }
+            }
+        }
+        let conn_matches: Vec<&String> = self
+            .display_order
+            .iter()
+            .filter(|k| {
+                self.displays
+                    .get(*k)
+                    .map(|d| d.phys_info.connector_name == sel)
+                    .unwrap_or(false)
+            })
+            .collect();
+        match conn_matches.len() {
+            1 => Ok(conn_matches[0].clone()),
+            0 => bail!("unknown active display '{sel}'"),
+            _ => bail!("ambiguous connector '{sel}'; qualify with card name (e.g. 'card1:{sel}')"),
+        }
+    }
+
+    fn active_card_connectors(&self, card_path: &str) -> HashSet<String> {
+        self.displays
+            .values()
+            .filter(|d| d.phys_info.card_path == card_path)
+            .map(|d| d.phys_info.connector_name.clone())
+            .collect()
+    }
+}
+
+fn effective_max_outputs(hermes: &HermesBackend, cfg: &DisplayConfig) -> u32 {
+    hermes
+        .caps
+        .output_count
+        .min(cfg.virtual_driver.max_outputs)
+        .min(MAX_VIRTUAL_OUTPUTS)
+}
+
+fn unique_runtime_id(existing: &BTreeMap<String, DisplayRuntime>, preferred: String) -> String {
+    if !existing.contains_key(&preferred) {
+        return preferred;
+    }
+    for n in 2..1000u32 {
+        let cand = format!("{preferred}-{n}");
+        if !existing.contains_key(&cand) {
+            return cand;
+        }
+    }
+    preferred
+}
+
+fn spawn_display_runtime(
+    id: String,
+    cfg: DisplayConfig,
+    cfg_idx: usize,
+    gpu: Arc<GpuDevice>,
+    initial_layout_name: &str,
+    passthrough: bool,
+    global_running: Arc<AtomicBool>,
+) -> Result<DisplayRuntime> {
+    let reservation = PhysicalOutputReservation::reserve(gpu, &cfg)?;
+    let phys_info = reservation.info.clone();
+
+    let driver_cfg = cfg.resolved_driver_config(cfg_idx);
+    let phys_mm = (phys_info.width_mm > 0 && phys_info.height_mm > 0)
+        .then_some((phys_info.width_mm, phys_info.height_mm));
+
+    let dirty_signal = Arc::new((Mutex::new(true), Condvar::new()));
+    let mut hermes = HermesBackend::init(&driver_cfg, phys_mm, Arc::clone(&dirty_signal))?;
+
+    let raw_profile = cfg
+        .layouts
+        .get(initial_layout_name)
+        .cloned()
+        .with_context(|| {
+            format!("display '{id}' has unknown layout '{initial_layout_name}'")
+        })?;
+    let layout_profile = raw_profile.resolved(phys_info.width, phys_info.height);
+    hermes.apply_layout(&layout_profile, phys_info.refresh_hz)?;
+
+    let hermes = Arc::new(Mutex::new(hermes));
+    let running = Arc::new(AtomicBool::new(true));
+    let presents_total = Arc::new(AtomicU64::new(0));
+    let cpu_fallback_active = Arc::new(AtomicBool::new(false));
+
+    let hermes_t = Arc::clone(&hermes);
+    let running_t = Arc::clone(&running);
+    let global_t = Arc::clone(&global_running);
+    let dirty_t = Arc::clone(&dirty_signal);
+    let presents_t = Arc::clone(&presents_total);
+    let fallback_t = Arc::clone(&cpu_fallback_active);
+    let thread_id = id.clone();
+
+    // Channel so spawn errors during thread-local GBM/EGL init are reported synchronously.
+    let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<()>>();
+
+    let present_thread = thread::Builder::new()
+        .name(format!("vmon-pres-{}", thread_id.replace(':', "-")))
+        .spawn(move || {
+            let mut output = match reservation.into_output(fallback_t) {
+                Ok(out) => {
+                    let _ = init_tx.send(Ok(()));
+                    out
+                }
+                Err(err) => {
+                    let _ = init_tx.send(Err(err));
+                    return;
+                }
+            };
+
+            while global_t.load(Ordering::Relaxed) && running_t.load(Ordering::Relaxed) {
+                {
+                    let (lock, cvar) = &*dirty_t;
+                    let mut dirty = lock.lock().unwrap();
+                    while !*dirty
+                        && global_t.load(Ordering::Relaxed)
+                        && running_t.load(Ordering::Relaxed)
+                    {
+                        let (guard, _) =
+                            cvar.wait_timeout(dirty, Duration::from_millis(50)).unwrap();
+                        dirty = guard;
+                    }
+                    *dirty = false;
+                }
+
+                if !global_t.load(Ordering::Relaxed) || !running_t.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let snaps = if let Ok(guard) = hermes_t.lock() {
+                    Some(physical::snapshot_slots(&guard.slots))
+                } else {
+                    None
+                };
+                if let Some(snaps) = snaps {
+                    if let Err(err) = output.present_snapshots(&snaps) {
+                        warn!(display = %thread_id, "present failed: {err:#}");
+                    } else {
+                        presents_t.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        })
+        .with_context(|| format!("spawn present thread for display '{id}'"))?;
+
+    match init_rx.recv() {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            let _ = present_thread.join();
+            return Err(err).with_context(|| format!("initialize graphics for display '{id}'"));
+        }
+        Err(_) => {
+            let _ = present_thread.join();
+            bail!("present thread for display '{id}' exited unexpectedly during init");
+        }
+    }
+
+    info!(
+        display = %id,
+        card = %phys_info.card_path,
+        connector = %phys_info.connector_name,
+        mode = format!("{}x{}@{}Hz", phys_info.width, phys_info.height, phys_info.refresh_hz),
+        layout = %initial_layout_name,
+        passthrough,
+        "physical display active"
+    );
+
+    Ok(DisplayRuntime {
+        id,
+        config: cfg,
+        passthrough,
+        active_layout: initial_layout_name.to_string(),
+        phys_info,
+        hermes,
+        running,
+        dirty_signal,
+        presents_total,
+        cpu_fallback_active,
+        present_thread: Some(present_thread),
+    })
+}
+
+fn find_matching_configured_display(
+    config: &VmonConfig,
+    card_path: &str,
+    connector_name: &str,
+) -> Option<(usize, DisplayConfig)> {
+    let base = card_basename(card_path);
+    for (idx, disp) in config.displays.iter().enumerate() {
+        let card_matches = disp.card == "auto"
+            || canonical_card_path(&disp.card) == card_path
+            || (base.is_some() && card_basename(&disp.card) == base);
+        let conn_matches = disp.connector == connector_name;
+        if card_matches && conn_matches {
+            return Some((idx, disp.clone()));
+        }
+    }
+    None
+}
+
+fn reconcile_hotplug(shared: &Arc<Mutex<DaemonState>>, global_running: &Arc<AtomicBool>) {
+    // Gather open GPUs without holding the lock across DRM probes.
+    let (gpus, config) = {
+        let Ok(state) = shared.lock() else {
+            return;
+        };
+        let gpus: Vec<(String, Arc<GpuDevice>)> =
+            state.gpus.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect();
+        (gpus, state.config.clone())
+    };
+
+    let mut to_stop: Vec<DisplayRuntime> = Vec::new();
+
+    for (card_path, gpu) in gpus {
+        if !global_running.load(Ordering::Relaxed) {
+            break;
+        }
+        let connected = gpu.list_connected_connectors();
+        let connected_names: HashSet<String> =
+            connected.iter().map(|c| c.name.clone()).collect();
+
+        // 1. Detect disconnected active displays on this card.
+        {
+            let Ok(mut state) = shared.lock() else {
+                continue;
+            };
+            let disconnected_keys: Vec<String> = state
+                .displays
+                .iter()
+                .filter(|(_, d)| {
+                    d.phys_info.card_path == card_path
+                        && !connected_names.contains(&d.phys_info.connector_name)
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+
+            for key in disconnected_keys {
+                if let Some(disp) = state.displays.remove(&key) {
+                    state.display_order.retain(|k| k != &key);
+                    info!(
+                        display = %key,
+                        card = %card_path,
+                        connector = %disp.phys_info.connector_name,
+                        "physical display disconnected; tearing down virtual outputs"
+                    );
+                    to_stop.push(disp);
+                }
+            }
+        }
+
+        // Stop torn-down displays outside the daemon mutex so IPC stays responsive.
+        for disp in to_stop.drain(..) {
+            disp.stop();
+        }
+
+        // 2. Detect newly connected displays on this card.
+        let active_conns = {
+            let Ok(state) = shared.lock() else {
+                continue;
+            };
+            state.active_card_connectors(&card_path)
+        };
+
+        for conn in connected {
+            if active_conns.contains(&conn.name) {
+                continue;
+            }
+            let (cfg_idx, disp_cfg, passthrough, preferred_id) =
+                if let Some((idx, mut matched)) =
+                    find_matching_configured_display(&config, &card_path, &conn.name)
+                {
+                    let id = matched.effective_id(idx);
+                    matched.card = card_path.clone();
+                    let is_pt = matched.passthrough;
+                    (idx, matched, is_pt, id)
+                } else if config.auto_passthrough_siblings {
+                    let pt = DisplayConfig::passthrough_for(&card_path, &conn.name);
+                    let id = pt.effective_id(0);
+                    (0, pt, true, id)
+                } else {
+                    continue;
+                };
+
+            let id = {
+                let Ok(state) = shared.lock() else {
+                    continue;
+                };
+                unique_runtime_id(&state.displays, preferred_id)
+            };
+            let initial_layout = disp_cfg.default_layout.clone();
+            match spawn_display_runtime(
+                id.clone(),
+                disp_cfg,
+                cfg_idx,
+                Arc::clone(&gpu),
+                &initial_layout,
+                passthrough,
+                Arc::clone(global_running),
+            ) {
+                Ok(runtime) => {
+                    if let Ok(mut state) = shared.lock() {
+                        state.display_order.push(id.clone());
+                        state.displays.insert(id, runtime);
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        card = %card_path,
+                        connector = %conn.name,
+                        "hotplug activation failed: {err:#}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn spawn_hotplug_monitor(
+    shared: Arc<Mutex<DaemonState>>,
+    running: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("vmon-hotplug".to_string())
+        .spawn(move || {
+            // Try binding a kernel uevent netlink socket for instant laptop dock/HDMI/DP detection;
+            // fall back to lightweight periodic scanning if unavailable.
+            let nl_fd = open_uevent_netlink_socket();
+            let mut buf = [0u8; 4096];
+
+            while running.load(Ordering::Relaxed) {
+                let should_scan = if let Some(fd) = nl_fd {
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 1500) };
+                    if rc > 0 {
+                        let n = unsafe {
+                            libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0)
+                        };
+                        if n > 0 {
+                            let msg = String::from_utf8_lossy(&buf[..n as usize]);
+                            msg.contains("SUBSYSTEM=drm") && msg.contains("HOTPLUG=1")
+                        } else {
+                            false
+                        }
+                    } else {
+                        rc == 0 // periodic safety rescan
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(1000));
+                    true
+                };
+
+                if !running.load(Ordering::Relaxed) {
+                    break;
+                }
+                if should_scan {
+                    debug!("reconciling physical display hotplug state");
+                    reconcile_hotplug(&shared, &running);
+                }
+            }
+
+            if let Some(fd) = nl_fd {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+        })
+        .expect("spawn hotplug monitor thread")
+}
+
+fn open_uevent_netlink_socket() -> Option<i32> {
+    const NETLINK_KOBJECT_UEVENT: libc::c_int = 15;
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            NETLINK_KOBJECT_UEVENT,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    addr.nl_family = libc::AF_NETLINK as u16;
+    addr.nl_pid = unsafe { libc::getpid() as u32 };
+    addr.nl_groups = 1; // kernel uevent multicast group
+    let rc = unsafe {
+        libc::bind(
+            fd,
+            &addr as *const libc::sockaddr_nl as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        unsafe { libc::close(fd) };
+        return None;
+    }
+    Some(fd)
 }
 
 fn main() -> Result<()> {
@@ -64,58 +564,164 @@ fn main() -> Result<()> {
 
     let args = Args::parse();
     let config = VmonConfig::from_file(&args.config)?;
-    let initial_layout = args
-        .layout
-        .unwrap_or_else(|| config.default_layout.clone());
-
-    if !config.layouts.contains_key(&initial_layout) {
-        anyhow::bail!("unknown layout '{initial_layout}'");
-    }
 
     if args.dry_run {
-        let info = PhysicalDisplay::probe_only(&config.physical)?;
-        info!(
-            card = %info.card_path,
-            connector = %info.connector_name,
-            mode = format!("{}x{}@{}Hz", info.width, info.height, info.refresh_hz),
-            layout = %initial_layout,
-            "dry-run succeeded"
-        );
+        for (idx, disp) in config.displays.iter().enumerate() {
+            let id = disp.effective_id(idx);
+            let layout = if idx == 0 {
+                args.layout.as_deref().unwrap_or(&disp.default_layout)
+            } else {
+                &disp.default_layout
+            };
+            if !disp.layouts.contains_key(layout) {
+                bail!("display '{id}' has unknown layout '{layout}'");
+            }
+            let info = PhysicalOutput::probe_only(disp)?;
+            info!(
+                display = %id,
+                card = %info.card_path,
+                connector = %info.connector_name,
+                mode = format!("{}x{}@{}Hz", info.width, info.height, info.refresh_hz),
+                mm = format!("{}x{}mm", info.width_mm, info.height_mm),
+                layout = %layout,
+                "dry-run succeeded"
+            );
+        }
         return Ok(());
     }
 
     let running = Arc::new(AtomicBool::new(true));
-    let dirty_signal = Arc::new((Mutex::new(true), Condvar::new()));
-
     {
         let running_sig = Arc::clone(&running);
-        let dirty_sig = Arc::clone(&dirty_signal);
         ctrlc::set_handler(move || {
             running_sig.store(false, Ordering::SeqCst);
-            let (lock, cvar) = &*dirty_sig;
-            if let Ok(mut d) = lock.lock() {
-                *d = true;
-                cvar.notify_all();
-            }
         })
         .context("install signal handler")?;
     }
 
-    let mut physical = PhysicalDisplay::open(&config.physical, config.virtual_driver.hdr_enable)?;
-    let phys_info = physical.info.clone();
+    let mut gpus: HashMap<String, Arc<GpuDevice>> = HashMap::new();
+    let mut displays: BTreeMap<String, DisplayRuntime> = BTreeMap::new();
+    let mut display_order: Vec<String> = Vec::new();
 
-    let mut hermes = HermesBackend::init(&config.virtual_driver, Arc::clone(&dirty_signal))?;
-    let layout_profile = config.layouts[&initial_layout].resolved(phys_info.width, phys_info.height);
-    hermes.apply_layout(&layout_profile, phys_info.refresh_hz)?;
+    // 1. Open each unique GPU card once and activate configured displays.
+    for (idx, disp_cfg) in config.displays.iter().enumerate() {
+        let preferred_id = disp_cfg.effective_id(idx);
+        let initial_layout = if idx == 0 {
+            args.layout.as_deref().unwrap_or(&disp_cfg.default_layout)
+        } else {
+            &disp_cfg.default_layout
+        };
+        if !disp_cfg.layouts.contains_key(initial_layout) {
+            bail!("display '{preferred_id}' has unknown layout '{initial_layout}'");
+        }
 
-    let presents_total = Arc::new(AtomicU64::new(0));
-    let shared = Arc::new(Mutex::new(RuntimeState {
+        let card_path = match resolve_auto_card_path(disp_cfg) {
+            Ok(p) => p,
+            Err(err) => {
+                warn!(display = %preferred_id, "could not resolve DRM card: {err:#}");
+                continue;
+            }
+        };
+
+        let gpu = if let Some(existing) = gpus.get(&card_path) {
+            Arc::clone(existing)
+        } else {
+            match GpuDevice::open(&card_path) {
+                Ok(dev) => {
+                    gpus.insert(card_path.clone(), Arc::clone(&dev));
+                    dev
+                }
+                Err(err) => {
+                    warn!(card = %card_path, "failed to open GPU device: {err:#}");
+                    continue;
+                }
+            }
+        };
+
+        let id = unique_runtime_id(&displays, preferred_id);
+        let is_pt = disp_cfg.passthrough;
+        match spawn_display_runtime(
+            id.clone(),
+            disp_cfg.clone(),
+            idx,
+            gpu,
+            initial_layout,
+            is_pt,
+            Arc::clone(&running),
+        ) {
+            Ok(runtime) => {
+                display_order.push(id.clone());
+                displays.insert(id, runtime);
+            }
+            Err(err) => {
+                warn!(
+                    display = %id,
+                    card = %card_path,
+                    connector = %disp_cfg.connector,
+                    "configured display unavailable at startup (will retry on hotplug): {err:#}"
+                );
+            }
+        }
+    }
+
+    // 2. Auto-expose any unconfigured connected sibling monitors on isolated cards as 1:1 passthrough.
+    if config.auto_passthrough_siblings {
+        let gpu_list: Vec<(String, Arc<GpuDevice>)> =
+            gpus.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect();
+        for (card_path, gpu) in gpu_list {
+            let active_conns: HashSet<String> = displays
+                .values()
+                .filter(|d| d.phys_info.card_path == card_path)
+                .map(|d| d.phys_info.connector_name.clone())
+                .collect();
+
+            for conn in gpu.list_connected_connectors() {
+                if active_conns.contains(&conn.name) {
+                    continue;
+                }
+                let pt_cfg = DisplayConfig::passthrough_for(&card_path, &conn.name);
+                let id = unique_runtime_id(&displays, pt_cfg.effective_id(0));
+                match spawn_display_runtime(
+                    id.clone(),
+                    pt_cfg,
+                    0,
+                    Arc::clone(&gpu),
+                    "fullscreen",
+                    true,
+                    Arc::clone(&running),
+                ) {
+                    Ok(runtime) => {
+                        info!(
+                            display = %id,
+                            card = %card_path,
+                            connector = %conn.name,
+                            "auto-exposed sibling monitor as 1:1 passthrough"
+                        );
+                        display_order.push(id.clone());
+                        displays.insert(id, runtime);
+                    }
+                    Err(err) => {
+                        warn!(
+                            card = %card_path,
+                            connector = %conn.name,
+                            "failed to auto-expose sibling monitor: {err:#}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if displays.is_empty() {
+        bail!("no physical displays could be activated on any configured DRM card");
+    }
+
+    let shared = Arc::new(Mutex::new(DaemonState {
         config_path: args.config.clone(),
         config: config.clone(),
-        active_layout: initial_layout.clone(),
-        hermes,
-        phys_info,
-        presents_total: Arc::clone(&presents_total),
+        gpus,
+        displays,
+        display_order,
     }));
 
     let ipc_socket_path = PathBuf::from(&config.socket_path);
@@ -123,57 +729,42 @@ fn main() -> Result<()> {
         ipc_socket_path.clone(),
         Arc::clone(&shared),
         Arc::clone(&running),
-        Arc::clone(&dirty_signal),
     )?;
+    let hotplug_thread = spawn_hotplug_monitor(Arc::clone(&shared), Arc::clone(&running));
 
     info!(
-        layout = %initial_layout,
         socket = %ipc_socket_path.display(),
         "vmon-presenter running"
     );
 
-    // Main present loop: wakes on virtual frame/cursor arrival and presents to physical ultrawide.
     while running.load(Ordering::Relaxed) {
-        {
-            let (lock, cvar) = &*dirty_signal;
-            let mut dirty = lock.lock().unwrap();
-            while !*dirty && running.load(Ordering::Relaxed) {
-                let (guard, _) = cvar.wait_timeout(dirty, Duration::from_millis(50)).unwrap();
-                dirty = guard;
-            }
-            *dirty = false;
-        }
-
-        if !running.load(Ordering::Relaxed) {
-            break;
-        }
-
-        let snaps = if let Ok(guard) = shared.lock() {
-            Some(physical::snapshot_slots(&guard.hermes.slots))
-        } else {
-            None
-        };
-        if let Some(snaps) = snaps {
-            if let Err(err) = physical.present_snapshots(&snaps) {
-                warn!("present failed: {err:#}");
-            } else {
-                presents_total.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        thread::sleep(Duration::from_millis(100));
     }
 
     info!("shutting down vmon-presenter cleanly");
     let _ = fs::remove_file(&ipc_socket_path);
     let _ = ipc_thread.join();
+    let _ = hotplug_thread.join();
+
+    // Stop all display runtimes cleanly (joins present threads -> restores CRTCs -> removes configfs cards).
+    let to_stop: Vec<DisplayRuntime> = {
+        let mut state = shared.lock().unwrap();
+        state.display_order.clear();
+        let keys: Vec<String> = state.displays.keys().cloned().collect();
+        keys.into_iter()
+            .filter_map(|k| state.displays.remove(&k))
+            .collect()
+    };
+    for disp in to_stop {
+        disp.stop();
+    }
+
     Ok(())
 }
 
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_IPC_CLIENTS: usize = 8;
 
-/// Check whether the peer connected to `stream` is authorized using `SO_PEERCRED`.
-/// Allows root (uid 0), the daemon's own euid, members of the `vmon` group (if present),
-/// and the active local `seat0` session owner recorded by systemd-logind.
 fn is_peer_authorized(stream: &UnixStream) -> bool {
     let mut cred = libc::ucred {
         pid: 0,
@@ -236,10 +827,9 @@ fn active_seat0_uid() -> Option<u32> {
 
 fn spawn_ipc_server(
     socket_path: PathBuf,
-    shared: Arc<Mutex<RuntimeState>>,
+    shared: Arc<Mutex<DaemonState>>,
     running: Arc<AtomicBool>,
-    dirty_signal: Arc<(Mutex<bool>, Condvar)>,
-) -> Result<thread::JoinHandle<()>> {
+) -> Result<JoinHandle<()>> {
     if let Some(parent) = socket_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -247,7 +837,6 @@ fn spawn_ipc_server(
         }
     }
     if Path::new(&socket_path).exists() {
-        // Avoid deleting a live sibling instance's socket; only unlink stale sockets.
         if UnixStream::connect(&socket_path).is_ok() {
             bail!(
                 "another vmon-presenter instance is already listening on {}",
@@ -264,8 +853,6 @@ fn spawn_ipc_server(
         .set_nonblocking(true)
         .context("set IPC socket non-blocking")?;
 
-    // If a dedicated `vmon` group exists, tighten socket to 0o660 owned by that group;
-    // otherwise allow local connect and enforce strict SO_PEERCRED authorization per client.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -315,15 +902,12 @@ fn spawn_ipc_server(
 
                         let shared_c = Arc::clone(&shared);
                         let running_c = Arc::clone(&running);
-                        let dirty_c = Arc::clone(&dirty_signal);
                         let active_c = Arc::clone(&active_clients);
                         let spawn_res = thread::Builder::new()
                             .name("vmon-ipc-conn".to_string())
                             .spawn(move || {
                                 let resp = match read_message::<_, IpcRequest>(&mut stream) {
-                                    Ok(req) => {
-                                        handle_ipc_request(req, &shared_c, &running_c, &dirty_c)
-                                    }
+                                    Ok(req) => handle_ipc_request(req, &shared_c, &running_c),
                                     Err(err) => IpcResponse::Error {
                                         message: format!("bad request: {err}"),
                                     },
@@ -353,20 +937,10 @@ fn spawn_ipc_server(
     Ok(handle)
 }
 
-fn effective_max_outputs(state: &RuntimeState) -> u32 {
-    state
-        .hermes
-        .caps
-        .output_count
-        .min(state.config.virtual_driver.max_outputs)
-        .min(MAX_VIRTUAL_OUTPUTS)
-}
-
 fn handle_ipc_request(
     req: IpcRequest,
-    shared: &Arc<Mutex<RuntimeState>>,
+    shared: &Arc<Mutex<DaemonState>>,
     running: &Arc<AtomicBool>,
-    dirty_signal: &Arc<(Mutex<bool>, Condvar)>,
 ) -> IpcResponse {
     let Ok(mut state) = shared.lock() else {
         return IpcResponse::Error {
@@ -376,44 +950,55 @@ fn handle_ipc_request(
 
     match req {
         IpcRequest::Status => {
-            let outputs = state
-                .hermes
-                .slots
+            let displays: Vec<DisplayStatus> = state
+                .display_order
                 .iter()
-                .map(|s| OutputStatus {
-                    index: s.index,
-                    name: s.rect.name.clone(),
-                    rect: s.rect.clone(),
-                    active_frames: s.frame_count.load(Ordering::Relaxed),
-                    cursor_visible: s.cursor_visible.load(Ordering::Relaxed),
-                })
+                .filter_map(|k| state.displays.get(k).map(DisplayRuntime::status))
                 .collect();
-
+            let Some(primary) = displays.first().cloned() else {
+                return IpcResponse::Error {
+                    message: "no active physical displays".to_string(),
+                };
+            };
             IpcResponse::Status {
-                physical_card: state.phys_info.card_path.clone(),
-                physical_connector: state.phys_info.connector_name.clone(),
-                physical_width: state.phys_info.width,
-                physical_height: state.phys_info.height,
-                physical_refresh_hz: state.phys_info.refresh_hz,
-                active_layout: state.active_layout.clone(),
-                hermes_card: state.hermes.card_node.clone(),
-                hermes_render_node: state.hermes.render_node.clone(),
-                presents_total: state.presents_total.load(Ordering::Relaxed),
-                max_outputs: effective_max_outputs(&state),
-                outputs,
+                physical_card: primary.physical_card,
+                physical_connector: primary.physical_connector,
+                physical_width: primary.physical_width,
+                physical_height: primary.physical_height,
+                physical_refresh_hz: primary.physical_refresh_hz,
+                active_layout: primary.active_layout,
+                hermes_card: primary.hermes_card,
+                hermes_render_node: primary.hermes_render_node,
+                presents_total: primary.presents_total,
+                max_outputs: primary.max_outputs,
+                outputs: primary.outputs,
+                displays,
             }
         }
-        IpcRequest::ListLayouts => {
-            let (pw, ph) = (state.phys_info.width, state.phys_info.height);
-            let layouts = state
+        IpcRequest::ListLayouts { display } => {
+            let key = match state.find_display_key(display.as_deref()) {
+                Ok(k) => k,
+                Err(e) => {
+                    return IpcResponse::Error {
+                        message: e.to_string(),
+                    }
+                }
+            };
+            let Some(disp) = state.displays.get(&key) else {
+                return IpcResponse::Error {
+                    message: format!("display '{key}' not found"),
+                };
+            };
+            let (pw, ph) = (disp.phys_info.width, disp.phys_info.height);
+            let layouts = disp
                 .config
                 .ordered_layout_names()
                 .into_iter()
                 .filter_map(|name| {
-                    let prof = state.config.layouts.get(&name)?;
+                    let prof = disp.config.layouts.get(&name)?;
                     let resolved = prof.resolved(pw, ph);
                     Some(LayoutSummary {
-                        active: name == state.active_layout,
+                        active: name == disp.active_layout,
                         name,
                         description: resolved.description,
                         monitor_count: resolved.monitors.len(),
@@ -422,53 +1007,86 @@ fn handle_ipc_request(
                 })
                 .collect();
             IpcResponse::Layouts {
-                active_layout: state.active_layout.clone(),
+                display: Some(key),
+                active_layout: disp.active_layout.clone(),
                 layouts,
             }
         }
-        IpcRequest::SetLayout { name } => {
-            let Some(raw_profile) = state.config.layouts.get(&name).cloned() else {
+        IpcRequest::SetLayout { name, display } => {
+            let key = match state.find_display_key(display.as_deref()) {
+                Ok(k) => k,
+                Err(e) => {
+                    return IpcResponse::Error {
+                        message: e.to_string(),
+                    }
+                }
+            };
+            let Some(disp) = state.displays.get_mut(&key) else {
                 return IpcResponse::Error {
-                    message: format!("unknown layout '{name}'"),
+                    message: format!("display '{key}' not found"),
                 };
             };
-            let profile = raw_profile.resolved(state.phys_info.width, state.phys_info.height);
-            let max_outputs = effective_max_outputs(&state) as usize;
+            let Some(raw_profile) = disp.config.layouts.get(&name).cloned() else {
+                return IpcResponse::Error {
+                    message: format!("display '{key}' has unknown layout '{name}'"),
+                };
+            };
+            let profile = raw_profile.resolved(disp.phys_info.width, disp.phys_info.height);
+            let mut hermes = disp.hermes.lock().unwrap();
+            let max_outputs = effective_max_outputs(&hermes, &disp.config) as usize;
             if profile.monitors.len() > max_outputs {
                 return IpcResponse::Error {
                     message: format!(
-                        "layout '{name}' defines {} monitors, exceeding live max_outputs ({max_outputs})",
+                        "layout '{name}' defines {} monitors, exceeding live max_outputs ({max_outputs}) on '{key}'",
                         profile.monitors.len()
                     ),
                 };
             }
-            if let Err(err) = state.config.validate_layout(
+            if let Err(err) = disp.config.validate_layout(
                 &name,
                 &profile,
-                state.phys_info.width,
-                state.phys_info.height,
+                disp.phys_info.width,
+                disp.phys_info.height,
             ) {
                 return IpcResponse::Error {
                     message: err.to_string(),
                 };
             }
-            let refresh = state.phys_info.refresh_hz;
-            match state.hermes.apply_layout(&profile, refresh) {
+            match hermes.apply_layout(&profile, disp.phys_info.refresh_hz) {
                 Ok(()) => {
-                    state.active_layout = name.clone();
+                    drop(hermes);
+                    disp.active_layout = name.clone();
+                    disp.passthrough = false;
                     IpcResponse::Ok {
-                        message: format!("switched active layout to '{name}'"),
+                        message: format!("switched display '{key}' to layout '{name}'"),
                     }
                 }
                 Err(err) => {
-                    warn!("failed to apply layout '{name}': {err:#}");
+                    warn!(display = %key, "failed to apply layout '{name}': {err:#}");
                     IpcResponse::Error {
-                        message: format!("failed to apply layout '{name}': {err:#}"),
+                        message: format!("failed to apply layout '{name}' on '{key}': {err:#}"),
                     }
                 }
             }
         }
-        IpcRequest::ApplyCustom { monitors, name } => {
+        IpcRequest::ApplyCustom {
+            monitors,
+            name,
+            display,
+        } => {
+            let key = match state.find_display_key(display.as_deref()) {
+                Ok(k) => k,
+                Err(e) => {
+                    return IpcResponse::Error {
+                        message: e.to_string(),
+                    }
+                }
+            };
+            let Some(disp) = state.displays.get_mut(&key) else {
+                return IpcResponse::Error {
+                    message: format!("display '{key}' not found"),
+                };
+            };
             let requested_label = name
                 .as_deref()
                 .map(str::trim)
@@ -482,46 +1100,42 @@ fn handle_ipc_request(
                 },
                 monitors,
             };
-            let max_outputs = effective_max_outputs(&state) as usize;
+            let mut hermes = disp.hermes.lock().unwrap();
+            let max_outputs = effective_max_outputs(&hermes, &disp.config) as usize;
             if profile.monitors.len() > max_outputs {
                 return IpcResponse::Error {
                     message: format!(
-                        "custom layout defines {} monitors, exceeding live max_outputs ({max_outputs})",
+                        "custom layout defines {} monitors, exceeding live max_outputs ({max_outputs}) on '{key}'",
                         profile.monitors.len()
                     ),
                 };
             }
-            if let Err(err) = state.config.validate_layout(
+            if let Err(err) = disp.config.validate_layout(
                 &active_label,
                 &profile,
-                state.phys_info.width,
-                state.phys_info.height,
+                disp.phys_info.width,
+                disp.phys_info.height,
             ) {
                 return IpcResponse::Error {
                     message: err.to_string(),
                 };
             }
-            let refresh = state.phys_info.refresh_hz;
-            match state.hermes.apply_layout(&profile, refresh) {
+            match hermes.apply_layout(&profile, disp.phys_info.refresh_hz) {
                 Ok(()) => {
-                    state.active_layout = active_label.clone();
-                    let msg = if requested_label.is_some() {
-                        format!(
-                            "applied layout '{active_label}' with {} virtual monitors",
+                    drop(hermes);
+                    disp.active_layout = active_label.clone();
+                    disp.passthrough = false;
+                    IpcResponse::Ok {
+                        message: format!(
+                            "applied layout '{active_label}' on '{key}' with {} virtual monitors",
                             profile.monitors.len()
-                        )
-                    } else {
-                        format!(
-                            "applied custom layout with {} virtual monitors",
-                            profile.monitors.len()
-                        )
-                    };
-                    IpcResponse::Ok { message: msg }
+                        ),
+                    }
                 }
                 Err(err) => {
-                    warn!("failed to apply custom layout: {err:#}");
+                    warn!(display = %key, "failed to apply custom layout: {err:#}");
                     IpcResponse::Error {
-                        message: format!("failed to apply custom layout: {err:#}"),
+                        message: format!("failed to apply custom layout on '{key}': {err:#}"),
                     }
                 }
             }
@@ -530,14 +1144,25 @@ fn handle_ipc_request(
             target,
             direction,
             ratio,
+            display,
         } => {
-            let current: Vec<VirtualMonitorRect> = state
-                .hermes
-                .slots
-                .iter()
-                .map(|s| s.rect.clone())
-                .collect();
-            let max_outputs = effective_max_outputs(&state) as usize;
+            let key = match state.find_display_key(display.as_deref()) {
+                Ok(k) => k,
+                Err(e) => {
+                    return IpcResponse::Error {
+                        message: e.to_string(),
+                    }
+                }
+            };
+            let Some(disp) = state.displays.get_mut(&key) else {
+                return IpcResponse::Error {
+                    message: format!("display '{key}' not found"),
+                };
+            };
+            let mut hermes = disp.hermes.lock().unwrap();
+            let current: Vec<VirtualMonitorRect> =
+                hermes.slots.iter().map(|s| s.rect.clone()).collect();
+            let max_outputs = effective_max_outputs(&hermes, &disp.config) as usize;
             let (orig_name, monitors) = match split_monitor_in_list(
                 &current,
                 &target,
@@ -552,96 +1177,102 @@ fn handle_ipc_request(
                     };
                 }
             };
-
             let profile = LayoutProfile {
                 description: format!("split '{orig_name}' {:?}", direction),
                 monitors,
             };
-            if let Err(err) = state.config.validate_layout(
+            if let Err(err) = disp.config.validate_layout(
                 "custom",
                 &profile,
-                state.phys_info.width,
-                state.phys_info.height,
+                disp.phys_info.width,
+                disp.phys_info.height,
             ) {
                 return IpcResponse::Error {
                     message: err.to_string(),
                 };
             }
-
-            let refresh = state.phys_info.refresh_hz;
-            match state.hermes.apply_layout(&profile, refresh) {
+            match hermes.apply_layout(&profile, disp.phys_info.refresh_hz) {
                 Ok(()) => {
-                    state.active_layout = "custom".to_string();
+                    drop(hermes);
+                    disp.active_layout = "custom".to_string();
+                    disp.passthrough = false;
                     IpcResponse::Ok {
                         message: format!(
-                            "split '{orig_name}' into {} virtual monitors total",
+                            "split '{orig_name}' on '{key}' into {} virtual monitors total",
                             profile.monitors.len()
                         ),
                     }
                 }
                 Err(err) => IpcResponse::Error {
-                    message: format!("failed to split monitor '{orig_name}': {err:#}"),
+                    message: format!("failed to split monitor '{orig_name}' on '{key}': {err:#}"),
                 },
             }
         }
         IpcRequest::ReloadConfig => match VmonConfig::from_file(&state.config_path) {
             Ok(new_cfg) => {
-                let live_outputs = state.hermes.caps.output_count;
-                if new_cfg.virtual_driver.max_outputs > live_outputs {
-                    return IpcResponse::Error {
-                        message: format!(
-                            "cannot reload: virtual_driver.max_outputs ({}) exceeds live Hermes-KMS output_count ({live_outputs}); restart vmon-presenter",
-                            new_cfg.virtual_driver.max_outputs
-                        ),
-                    };
-                }
-                let mut restart_fields = Vec::new();
+                let mut restart_notes = Vec::new();
                 if new_cfg.socket_path != state.config.socket_path {
-                    restart_fields.push("socket_path");
+                    restart_notes.push("socket_path".to_string());
                 }
-                if new_cfg.physical.card != state.config.physical.card
-                    || new_cfg.physical.connector != state.config.physical.connector
-                    || new_cfg.physical.width != state.config.physical.width
-                    || new_cfg.physical.height != state.config.physical.height
-                    || new_cfg.physical.refresh_hz != state.config.physical.refresh_hz
-                {
-                    restart_fields.push("physical.*");
+                let mut updated = 0usize;
+                for (idx, new_disp) in new_cfg.displays.iter().enumerate() {
+                    let target_key = state.displays.iter().find_map(|(k, d)| {
+                        let card_match = new_disp.card == "auto"
+                            || canonical_card_path(&new_disp.card) == d.phys_info.card_path
+                            || card_basename(&new_disp.card)
+                                == card_basename(&d.phys_info.card_path);
+                        let conn_match = new_disp.connector == "auto"
+                            || new_disp.connector == d.phys_info.connector_name;
+                        if k == &new_disp.effective_id(idx) || (card_match && conn_match) {
+                            Some(k.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(key) = target_key {
+                        if let Some(disp) = state.displays.get_mut(&key) {
+                            let live_outputs = disp.hermes.lock().unwrap().caps.output_count;
+                            if new_disp.virtual_driver.max_outputs > live_outputs {
+                                restart_notes.push(format!(
+                                    "{key}:max_outputs({}>{live_outputs})",
+                                    new_disp.virtual_driver.max_outputs
+                                ));
+                            } else {
+                                if new_disp.virtual_driver.hdr_enable
+                                    != disp.config.virtual_driver.hdr_enable
+                                {
+                                    restart_notes.push(format!("{key}:hdr_enable"));
+                                }
+                                disp.config.default_layout = new_disp.default_layout.clone();
+                                disp.config.layout_order = new_disp.layout_order.clone();
+                                disp.config.layouts = new_disp.layouts.clone();
+                                disp.config.passthrough = new_disp.passthrough;
+                                disp.passthrough = new_disp.passthrough;
+                                disp.config.virtual_driver.max_outputs =
+                                    new_disp.virtual_driver.max_outputs;
+                                updated += 1;
+                            }
+                        }
+                    }
                 }
-                if new_cfg.virtual_driver.hdr_enable != state.config.virtual_driver.hdr_enable {
-                    restart_fields.push("virtual_driver.hdr_enable");
-                }
-                if new_cfg.virtual_driver.configfs_group
-                    != state.config.virtual_driver.configfs_group
-                {
-                    restart_fields.push("virtual_driver.configfs_group");
-                }
-                if new_cfg.virtual_driver.max_outputs != state.config.virtual_driver.max_outputs {
-                    restart_fields.push("virtual_driver.max_outputs");
-                }
-                if new_cfg.virtual_driver.monitor_name != state.config.virtual_driver.monitor_name {
-                    restart_fields.push("virtual_driver.monitor_name");
-                }
-                if new_cfg.virtual_driver.output_prefix != state.config.virtual_driver.output_prefix
-                {
-                    restart_fields.push("virtual_driver.output_prefix");
-                }
-
-                let count = new_cfg.layouts.len();
                 state.config = new_cfg;
-                let msg = if restart_fields.is_empty() {
-                    format!(
-                        "reloaded {} ({count} layouts available)",
-                        state.config_path.display()
-                    )
+                if restart_notes.is_empty() {
+                    IpcResponse::Ok {
+                        message: format!(
+                            "reloaded {} ({updated} active display(s) updated)",
+                            state.config_path.display()
+                        ),
+                    }
                 } else {
-                    let note = restart_fields.join(", ");
+                    let note = restart_notes.join(", ");
                     warn!("config reloaded; restart required for: {note}");
-                    format!(
-                        "reloaded {} ({count} layouts available; restart required to apply: {note})",
-                        state.config_path.display()
-                    )
-                };
-                IpcResponse::Ok { message: msg }
+                    IpcResponse::Ok {
+                        message: format!(
+                            "reloaded {} ({updated} display(s) updated; restart required for: {note})",
+                            state.config_path.display()
+                        ),
+                    }
+                }
             }
             Err(err) => IpcResponse::Error {
                 message: format!("failed to reload config: {err}"),
@@ -649,11 +1280,6 @@ fn handle_ipc_request(
         },
         IpcRequest::Shutdown => {
             running.store(false, Ordering::SeqCst);
-            let (lock, cvar) = &**dirty_signal;
-            if let Ok(mut d) = lock.lock() {
-                *d = true;
-                cvar.notify_all();
-            }
             IpcResponse::Ok {
                 message: "shutting down".to_string(),
             }

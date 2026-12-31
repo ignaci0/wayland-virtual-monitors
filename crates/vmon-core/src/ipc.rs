@@ -20,20 +20,29 @@ pub enum SplitDirection {
 #[serde(tag = "cmd", rename_all = "kebab-case")]
 pub enum IpcRequest {
     Status,
-    ListLayouts,
+    ListLayouts {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<String>,
+    },
     SetLayout {
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<String>,
     },
     ApplyCustom {
         monitors: Vec<VirtualMonitorRect>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<String>,
     },
     SplitMonitor {
         target: String,
         direction: SplitDirection,
         #[serde(default)]
         ratio: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<String>,
     },
     ReloadConfig,
     Shutdown,
@@ -46,6 +55,27 @@ pub struct OutputStatus {
     pub rect: VirtualMonitorRect,
     pub active_frames: u64,
     pub cursor_visible: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DisplayStatus {
+    pub id: String,
+    pub physical_card: String,
+    pub physical_connector: String,
+    pub physical_width: u32,
+    pub physical_height: u32,
+    pub physical_refresh_hz: u32,
+    pub active_layout: String,
+    pub hermes_card: String,
+    pub hermes_render_node: String,
+    pub presents_total: u64,
+    #[serde(default)]
+    pub max_outputs: u32,
+    #[serde(default)]
+    pub passthrough: bool,
+    #[serde(default)]
+    pub cpu_fallback_active: bool,
+    pub outputs: Vec<OutputStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -80,8 +110,12 @@ pub enum IpcResponse {
         #[serde(default)]
         max_outputs: u32,
         outputs: Vec<OutputStatus>,
+        #[serde(default)]
+        displays: Vec<DisplayStatus>,
     },
     Layouts {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<String>,
         active_layout: String,
         layouts: Vec<LayoutSummary>,
     },
@@ -123,6 +157,7 @@ mod tests {
     fn roundtrip_ipc_request_and_response() {
         let req = IpcRequest::SetLayout {
             name: "dual-16x9-right".to_string(),
+            display: Some("card1:DP-1".to_string()),
         };
         let mut buf = Vec::new();
         write_message(&mut buf, &req).unwrap();
@@ -140,7 +175,6 @@ mod tests {
         let rdecoded: IpcResponse = read_message(&mut rcursor).unwrap();
         assert_eq!(resp, rdecoded);
 
-        // ApplyCustom with optional name round-trips and stays backward compatible.
         let named = IpcRequest::ApplyCustom {
             monitors: vec![VirtualMonitorRect {
                 name: "main".to_string(),
@@ -151,6 +185,7 @@ mod tests {
                 refresh_hz: 0,
             }],
             name: Some("90s".to_string()),
+            display: Some("card1:HDMI-A-2".to_string()),
         };
         let mut nbuf = Vec::new();
         write_message(&mut nbuf, &named).unwrap();
@@ -158,8 +193,16 @@ mod tests {
         let ndecoded: IpcRequest = read_message(&mut ncursor).unwrap();
         assert_eq!(named, ndecoded);
 
+        // Omitting `display` remains accepted.
         let legacy_json = br#"{"cmd":"apply-custom","monitors":[{"name":"main","x":0,"y":0,"width":1920,"height":1080}]}"#;
         let legacy: IpcRequest = serde_json::from_slice(legacy_json).unwrap();
-        assert!(matches!(legacy, IpcRequest::ApplyCustom { name: None, .. }));
+        assert!(matches!(
+            legacy,
+            IpcRequest::ApplyCustom {
+                name: None,
+                display: None,
+                ..
+            }
+        ));
     }
 }
