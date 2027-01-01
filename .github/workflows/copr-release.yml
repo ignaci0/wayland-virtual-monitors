@@ -1,0 +1,14 @@
+name: Trigger COPR build on release
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  trigger-copr:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger COPR rebuild
+        env:
+          COPR_WEBHOOK_URL: ${{ secrets.COPR_WEBHOOK_URL }}
+        run: curl -fsSL -X POST "$COPR_WEBHOOK_URL"
