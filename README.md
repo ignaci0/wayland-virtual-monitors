@@ -24,8 +24,8 @@ Desktop-environment and window-manager agnostic virtual monitor splitting ("Soft
 ### Dual Virtual Monitor Layout (`Right 16:9`)
 ![Dual virtual monitor layout editor](docs/screenshots/layout-dual.png)
 
-### Single Full-Screen Profile
-![Single full-screen profile](docs/screenshots/layout-single.png)
+### Triple Virtual Monitor Layout (`90s`)
+![Triple virtual monitor layout editor](docs/screenshots/layout-triple.png)
 
 ### Daemon & System Management
 ![Daemon and System tab](docs/screenshots/daemon-system.png)
