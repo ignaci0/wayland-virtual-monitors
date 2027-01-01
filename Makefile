@@ -1,4 +1,4 @@
-VERSION         := 0.3.0
+VERSION         := 0.4.0
 NAME            := wayland-virtual-monitors
 PREFIX          ?= /usr/local
 MANDIR          ?= $(PREFIX)/share/man

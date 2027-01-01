@@ -1,6 +1,6 @@
 Name:           wayland-virtual-monitors
-Version:        0.3.0
-Release:        2%{?dist}
+Version:        0.4.0
+Release:        1%{?dist}
 Summary:        DE/WM-agnostic Wayland virtual monitor splitting (Software PBP)
 
 License:        MIT
@@ -121,6 +121,20 @@ install -Dm644 packaging/99-vmon-seat.rules %{buildroot}%{_datadir}/%{name}/99-v
 %{_mandir}/man1/vmon-gui.1*
 
 %changelog
+* Fri Jan 01 2027 Ignacio <ignacio@localhost> - 0.4.0-1
+- Add multi-physical-monitor support with per-connector [[displays]] layouts,
+  auto-passthrough for unconfigured monitors, live DRM hotplug/unplug, and
+  mixed-vendor multi-GPU CPU readback fallback.
+- Reorganize vmon-gui sidebar with top-level GPU cards (Managed/Unmanaged
+  switch with confirmation dialogs and udev seat-rule sync), drag-and-drop
+  layout reordering indicators, larger 1280x900 default window, and preserved
+  layouts when toggling passthrough mode.
+- BREAKING: legacy single-display [physical] / top-level [layouts.*] config
+  format is ignored; migrate to [[displays]] with [displays.layouts.*].
+- Bundle vendored Cargo crates and .copr/Makefile for Fedora COPR builds
+  (x86_64 and aarch64), and add Recommends: hermes-kms-dkms.
+- Update README screenshots and COPR install/setup documentation.
+
 * Fri Jan 01 2027 Ignacio <ignacio@localhost> - 0.3.0-2
 - Bundle vendored Cargo crates as Source1 and build/test with --offline for
   Fedora COPR compatibility.
