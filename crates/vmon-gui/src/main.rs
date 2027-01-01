@@ -2025,12 +2025,20 @@ fn build_ui(app: &Application) {
                     gpu_lbl.add_css_class("dim-label");
                     gpu_box.append(&gpu_lbl);
 
-                    let state_pill = Label::new(Some(if is_isolated {
-                        "Isolated"
+                    let (state_text, state_tip) = if is_isolated {
+                        (
+                            "Managed",
+                            "Controlled by vmon-presenter (isolated from seat0 so connectors can be split or passed through 1:1)",
+                        )
                     } else {
-                        "Native"
-                    }));
+                        (
+                            "Unmanaged",
+                            "Not touched by vmon; driven directly by your desktop compositor",
+                        )
+                    };
+                    let state_pill = Label::new(Some(state_text));
                     state_pill.add_css_class("system-pill");
+                    state_pill.set_tooltip_text(Some(state_tip));
                     gpu_box.append(&state_pill);
 
                     let gpu_row = ListBoxRow::new();
@@ -2064,14 +2072,17 @@ fn build_ui(app: &Application) {
                             clbl.add_css_class("row-title");
                             nbox.append(&clbl);
 
-                            let npill = Label::new(Some("Native"));
+                            let npill = Label::new(Some("Unmanaged"));
                             npill.add_css_class("system-pill");
+                            npill.set_tooltip_text(Some(
+                                "Driven directly by your desktop compositor (not managed by vmon)",
+                            ));
                             nbox.append(&npill);
 
                             let use_btn = Button::with_label("Split");
                             use_btn.add_css_class("pill-btn");
                             use_btn.set_tooltip_text(Some(&format!(
-                                "Isolate {} and use {} for virtual monitors",
+                                "Manage {} and use {} for virtual monitors",
                                 gpu.card_name, conn.name
                             )));
                             let card_p = gpu.card_path.clone();
