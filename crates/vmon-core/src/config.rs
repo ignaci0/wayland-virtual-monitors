@@ -320,7 +320,10 @@ impl DisplayConfig {
     }
 
     pub fn layouts_match(&self, other: &Self) -> bool {
-        self.default_layout == other.default_layout
+        self.card == other.card
+            && self.connector == other.connector
+            && self.passthrough == other.passthrough
+            && self.default_layout == other.default_layout
             && self.ordered_layout_names() == other.ordered_layout_names()
             && self.layouts == other.layouts
     }

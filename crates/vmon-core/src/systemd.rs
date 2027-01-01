@@ -902,8 +902,25 @@ pub fn sync_system_config(source_cfg: &Path) -> Result<String> {
             .arg(&target)
             .status();
     }
+    // Keep permanent udev seat-isolation rules aligned with the newly synced [[displays]]
+    // cards (takes effect on next reboot; never triggers live unplug on the active desktop).
+    let mut udev_note = String::new();
+    let udev_path = Path::new(UDEV_RULE_PATH);
+    if udev_path.exists() {
+        let cards = detect_physical_card_names(Some(&target));
+        if !cards.is_empty() {
+            let content = render_udev_rules_for_cards(&load_udev_rule_template(), &cards);
+            if fs::write(udev_path, content).is_ok() {
+                let _ = fs::set_permissions(udev_path, fs::Permissions::from_mode(0o644));
+                let _ = Command::new("/usr/bin/udevadm")
+                    .args(["control", "--reload-rules"])
+                    .status();
+                udev_note = format!(" Updated udev isolation rule for: {}.", cards.join(", "));
+            }
+        }
+    }
     Ok(format!(
-        "Synced {} to {}.",
+        "Synced {} to {}.{udev_note}",
         source_cfg.display(),
         target.display()
     ))

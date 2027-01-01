@@ -221,13 +221,32 @@ fn spawn_display_runtime(
     let dirty_signal = Arc::new((Mutex::new(true), Condvar::new()));
     let mut hermes = HermesBackend::init(&driver_cfg, phys_mm, Arc::clone(&dirty_signal))?;
 
-    let raw_profile = cfg
-        .layouts
-        .get(initial_layout_name)
-        .cloned()
-        .with_context(|| {
-            format!("display '{id}' has unknown layout '{initial_layout_name}'")
-        })?;
+    let (active_layout_name, raw_profile) = if passthrough {
+        (
+            "fullscreen".to_string(),
+            LayoutProfile {
+                description: "1:1 passthrough".to_string(),
+                monitors: vec![VirtualMonitorRect {
+                    name: "main".to_string(),
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 0,
+                    refresh_hz: 0,
+                }],
+            },
+        )
+    } else {
+        (
+            initial_layout_name.to_string(),
+            cfg.layouts
+                .get(initial_layout_name)
+                .cloned()
+                .with_context(|| {
+                    format!("display '{id}' has unknown layout '{initial_layout_name}'")
+                })?,
+        )
+    };
     let layout_profile = raw_profile.resolved(phys_info.width, phys_info.height);
     hermes.apply_layout(&layout_profile, phys_info.refresh_hz)?;
 
@@ -313,7 +332,7 @@ fn spawn_display_runtime(
         card = %phys_info.card_path,
         connector = %phys_info.connector_name,
         mode = format!("{}x{}@{}Hz", phys_info.width, phys_info.height, phys_info.refresh_hz),
-        layout = %initial_layout_name,
+        layout = %active_layout_name,
         passthrough,
         "physical display active"
     );
@@ -322,7 +341,7 @@ fn spawn_display_runtime(
         id,
         config: cfg,
         passthrough,
-        active_layout: initial_layout_name.to_string(),
+        active_layout: active_layout_name,
         phys_info,
         hermes,
         running,
