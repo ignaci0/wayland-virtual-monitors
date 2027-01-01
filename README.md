@@ -92,6 +92,41 @@ sudo make uninstall
 
 ## Building & Installing RPM Packages (Fedora)
 
+### Installing from Fedora COPR (once published)
+
+```bash
+# Enable the COPR repository (ships both wayland-virtual-monitors and an
+# unofficial rebuild of upstream hermes-kms-dkms for fedora-45 x86_64/aarch64)
+sudo dnf copr enable ignaci0/wayland-virtual-monitors
+
+# Install core + GUI (pulls in hermes-kms-dkms via Recommends:)
+sudo dnf install wayland-virtual-monitors wayland-virtual-monitors-gui
+```
+
+> **Note:** On **Secure Boot** systems, DKMS kernel modules (`hermes-kms-dkms`) require MOK enrollment before the kernel will load them.
+
+### COPR Repository Setup (Maintainers)
+
+`.copr/Makefile` supports COPR's **`make_srpm`** builder for both packages in the same COPR repository (target chroots: `fedora-45-x86_64`, `fedora-45-aarch64`):
+
+1. **Create a COPR project** named `wayland-virtual-monitors` with chroots `fedora-45-x86_64` and `fedora-45-aarch64`, crediting <https://github.com/Open-Pantheon/Hermes-KMS> as the upstream source for the unofficial `hermes-kms-dkms` rebuild.
+2. **Add package `wayland-virtual-monitors`:**
+   - Source Type: **SCM** → Clone URL `https://github.com/ignaci0/wayland-virtual-monitors.git`
+   - Build SRPM method: **`make_srpm`**
+   - Spec File: `packaging/rpm/wayland-virtual-monitors.spec`
+   - Makefile: `.copr/Makefile`
+   - **Enable internet access** for SRPM generation (needed for `cargo vendor`; the RPM build itself runs strictly `--offline`)
+   - Enable **Auto-rebuild** via the GitHub webhook on `ignaci0/wayland-virtual-monitors`
+3. **Add package `hermes-kms-dkms`:**
+   - Source Type: **SCM** → Clone URL `https://github.com/ignaci0/wayland-virtual-monitors.git`
+   - Build SRPM method: **`make_srpm`**
+   - Spec File: `hermes-kms.spec`
+   - Makefile: `.copr/Makefile`
+   - **Enable internet access** for SRPM generation (downloads the unmodified upstream release tarball and spec from `Open-Pantheon/Hermes-KMS`)
+   - Leave **Auto-rebuild** disabled and trigger a manual rebuild whenever `HERMES_VERSION` in `.copr/Makefile` is bumped.
+
+### Building Locally
+
 Build versioned `0.3.0` binary RPMs and SRPM locally:
 
 ```bash

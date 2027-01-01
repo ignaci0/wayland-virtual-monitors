@@ -14,8 +14,9 @@ HERMES_DIR       = third_party/Hermes-KMS
 DIST_DIR         = dist
 RPM_TOPDIR       = $(CURDIR)/$(DIST_DIR)/rpmbuild
 TARBALL          = $(DIST_DIR)/$(NAME)-$(VERSION).tar.gz
+VENDOR_TARBALL   = $(DIST_DIR)/$(NAME)-$(VERSION)-vendor.tar.gz
 
-.PHONY: all build test install install-services install-dkms uninstall-dkms uninstall-services uninstall dist rpm clean
+.PHONY: all build test install install-services install-dkms uninstall-dkms uninstall-services uninstall dist dist-vendor rpm clean
 
 all: build
 
@@ -150,12 +151,24 @@ dist:
 		--exclude='./target' \
 		--exclude='./third_party' \
 		--exclude='./dist' \
+		--exclude='./.copr' \
 		-czf "$(TARBALL)" .
 	@echo "Created release tarball: $(TARBALL)"
 
-rpm: dist
+dist-vendor:
+	mkdir -p "$(DIST_DIR)"
+	@set -eu; \
+	stage="$$(mktemp -d)"; \
+	trap 'rm -rf "$$stage"' EXIT; \
+	mkdir -p "$$stage/.cargo"; \
+	$(CARGO) vendor --locked "$$stage/vendor" > "$$stage/.cargo/config.toml"; \
+	sed -i "s|$$stage/vendor|vendor|g" "$$stage/.cargo/config.toml"; \
+	tar -C "$$stage" -czf "$(VENDOR_TARBALL)" vendor .cargo
+	@echo "Created vendored crate tarball: $(VENDOR_TARBALL)"
+
+rpm: dist dist-vendor
 	mkdir -p "$(RPM_TOPDIR)/SOURCES" "$(RPM_TOPDIR)/SPECS" "$(RPM_TOPDIR)/BUILD" "$(RPM_TOPDIR)/RPMS" "$(RPM_TOPDIR)/SRPMS"
-	cp "$(TARBALL)" "$(RPM_TOPDIR)/SOURCES/"
+	cp "$(TARBALL)" "$(VENDOR_TARBALL)" "$(RPM_TOPDIR)/SOURCES/"
 	cp packaging/rpm/$(NAME).spec "$(RPM_TOPDIR)/SPECS/"
 	rpmbuild --define "_topdir $(RPM_TOPDIR)" -ba "$(RPM_TOPDIR)/SPECS/$(NAME).spec"
 	@echo ""

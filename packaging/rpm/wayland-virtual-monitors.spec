@@ -1,11 +1,12 @@
 Name:           wayland-virtual-monitors
 Version:        0.3.0
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        DE/WM-agnostic Wayland virtual monitor splitting (Software PBP)
 
 License:        MIT
 URL:            https://github.com/ignaci0/wayland-virtual-monitors
 Source0:        %{name}-%{version}.tar.gz
+Source1:        %{name}-%{version}-vendor.tar.gz
 
 BuildRequires:  cargo
 BuildRequires:  rustc
@@ -22,6 +23,7 @@ Requires:       mesa-libgbm
 Requires:       mesa-libEGL
 Requires:       mesa-libGLES
 Requires:       polkit
+Recommends:     hermes-kms-dkms
 Requires(post): systemd
 Requires(preun): systemd
 Requires(postun): systemd
@@ -54,12 +56,13 @@ plus safe RAM-only test mode and D-Bus systemd management.
 
 %prep
 %autosetup -n %{name}-%{version}
+tar -xf %{SOURCE1}
 
 %build
-cargo build --release --locked
+cargo build --release --locked --offline
 
 %check
-cargo test --workspace --locked
+cargo test --workspace --locked --offline
 
 %install
 # Core binaries, config, and manpages
@@ -118,6 +121,14 @@ install -Dm644 packaging/99-vmon-seat.rules %{buildroot}%{_datadir}/%{name}/99-v
 %{_mandir}/man1/vmon-gui.1*
 
 %changelog
+* Fri Jan 01 2027 Ignacio <ignacio@localhost> - 0.3.0-2
+- Bundle vendored Cargo crates as Source1 and build/test with --offline for
+  Fedora COPR compatibility.
+- Add Recommends: hermes-kms-dkms so users installing from COPR get the driver
+  automatically while keeping upstream installs possible.
+- Add .copr/Makefile for automated COPR make_srpm builds of both
+  wayland-virtual-monitors and hermes-kms-dkms.
+
 * Wed Dec 30 2026 Ignacio <ignacio@localhost> - 0.3.0-1
 - Sync per-user and system configs cleanly: vmonctl list/layout/reload/system
   status now recognize ~/.config/vmon/config.toml profiles, apply user-only or
