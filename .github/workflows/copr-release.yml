@@ -3,6 +3,7 @@ name: Trigger COPR build on release
 on:
   release:
     types: [published]
+  workflow_dispatch:
 
 jobs:
   trigger-copr:
@@ -11,4 +12,14 @@ jobs:
       - name: Trigger COPR rebuild
         env:
           COPR_WEBHOOK_URL: ${{ secrets.COPR_WEBHOOK_URL }}
-        run: curl -fsSL -X POST "$COPR_WEBHOOK_URL"
+        run: |
+          url="$(printf '%s' "$COPR_WEBHOOK_URL" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          if [[ -z "$url" ]]; then
+            echo "COPR_WEBHOOK_URL secret is empty." >&2
+            exit 1
+          fi
+          if [[ "$url" != https://* ]]; then
+            echo "COPR_WEBHOOK_URL must be an https:// URL (check for extra prefix like 'curl -X POST')." >&2
+            exit 1
+          fi
+          curl -fsSL -X POST "$url"
