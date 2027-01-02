@@ -329,7 +329,7 @@ impl PhysicalOutputReservation {
         let gbm = GbmDevice::new(Card(gbm_file)).context("create GBM device on physical card")?;
         let (width, height) = (self.info.width, self.info.height);
 
-        let (surface, compositor, ten_bit) = if self.hdr_enable {
+        let (compositor, surface, ten_bit) = if self.hdr_enable {
             match try_create_surface_and_gles(
                 &gbm,
                 width,
@@ -338,19 +338,19 @@ impl PhysicalOutputReservation {
                 true,
                 Arc::clone(&cpu_fallback_active),
             ) {
-                Ok((surf, comp)) => {
+                Ok((comp, surf)) => {
                     info!(
                         connector = %self.info.connector_name,
                         "initialized 10-bit XRGB2101010 (XR30) HDR-capable scanout surface"
                     );
-                    (surf, comp, true)
+                    (comp, surf, true)
                 }
                 Err(err) => {
                     warn!(
                         connector = %self.info.connector_name,
                         "10-bit XR30 surface unavailable ({err:#}), falling back to 8-bit XRGB8888"
                     );
-                    let (surf, comp) = try_create_surface_and_gles(
+                    let (comp, surf) = try_create_surface_and_gles(
                         &gbm,
                         width,
                         height,
@@ -358,11 +358,11 @@ impl PhysicalOutputReservation {
                         false,
                         Arc::clone(&cpu_fallback_active),
                     )?;
-                    (surf, comp, false)
+                    (comp, surf, false)
                 }
             }
         } else {
-            let (surf, comp) = try_create_surface_and_gles(
+            let (comp, surf) = try_create_surface_and_gles(
                 &gbm,
                 width,
                 height,
@@ -370,7 +370,7 @@ impl PhysicalOutputReservation {
                 false,
                 Arc::clone(&cpu_fallback_active),
             )?;
-            (surf, comp, false)
+            (comp, surf, false)
         };
 
         let flip_waiter = self.gpu.register_crtc_waiter(self.crtc_handle);
@@ -385,11 +385,11 @@ impl PhysicalOutputReservation {
             crtc_handle: self.crtc_handle,
             mode: self.mode,
             saved_crtc: self.saved_crtc.take(),
-            _gbm: gbm,
-            surface,
-            compositor,
-            fb_cache: HashMap::new(),
             current_bo: None,
+            compositor,
+            surface,
+            _gbm: gbm,
+            fb_cache: HashMap::new(),
             initialized_crtc: false,
             ten_bit,
             colorspace_prop: self.colorspace_prop,
@@ -417,11 +417,14 @@ pub struct PhysicalOutput {
     crtc_handle: crtc::Handle,
     mode: Mode,
     saved_crtc: Option<crtc::Info>,
-    _gbm: GbmDevice<Card>,
-    surface: GbmSurface<()>,
-    compositor: GlesCompositor,
-    fb_cache: HashMap<u32, framebuffer::Handle>,
+    // Drop order is critical: Rust drops fields in declaration order after Drop::drop().
+    // `current_bo` must be released before `surface`, `compositor` (EGL/GLES) must tear down
+    // before `surface` and `_gbm`, and `surface` must be destroyed before `_gbm`.
     current_bo: Option<BufferObject<()>>,
+    compositor: GlesCompositor,
+    surface: GbmSurface<()>,
+    _gbm: GbmDevice<Card>,
+    fb_cache: HashMap<u32, framebuffer::Handle>,
     initialized_crtc: bool,
     ten_bit: bool,
     colorspace_prop: Option<property::Handle>,
@@ -533,8 +536,10 @@ impl PhysicalOutput {
                 .page_flip(self.crtc_handle, fb, PageFlipFlags::EVENT, None)
         {
             // Recover automatically on next frame after suspend/resume (S3/s0ix) or DPMS wake
-            // by re-initializing the CRTC via `set_crtc`.
+            // by re-initializing the CRTC via `set_crtc` and re-syncing HDR properties.
             self.initialized_crtc = false;
+            self.physical_is_hdr = false;
+            self.active_hdr_metadata = None;
             return Err(err).context("drmModePageFlip (will re-initialize CRTC on next frame)");
         }
 
@@ -543,6 +548,8 @@ impl PhysicalOutput {
             // if the flip completes late, and force a clean `set_crtc` on the next frame.
             self.current_bo = Some(next_bo);
             self.initialized_crtc = false;
+            self.physical_is_hdr = false;
+            self.active_hdr_metadata = None;
             bail!(
                 "timed out waiting for DRM page flip completion on {} ({})",
                 self.info.card_path,
@@ -629,6 +636,9 @@ impl PhysicalOutput {
                         connector = %self.info.connector_name,
                         "atomic_commit(ALLOW_MODESET) back to SDR failed: {err}"
                     );
+                    // Keep `physical_is_hdr = true` so subsequent SDR frames keep converting to PQ
+                    // and the next frame retries transitioning back to SDR.
+                    return;
                 }
                 if let Some(old_blob) = self.hdr_blob_id.take() {
                     let _ = self.gpu.card.destroy_property_blob(old_blob);
@@ -697,6 +707,9 @@ pub fn resolve_auto_card_path(cfg: &DisplayConfig) -> Result<String> {
         for &conn_h in res.connectors() {
             if let Ok(conn) = card.get_connector(conn_h, false) {
                 if conn.state() != connector::State::Connected {
+                    continue;
+                }
+                if matches!(conn.interface(), connector::Interface::Writeback) {
                     continue;
                 }
                 if cfg.connector != "auto" {
@@ -926,7 +939,7 @@ fn try_create_surface_and_gles(
     format: Format,
     ten_bit: bool,
     cpu_fallback_active: Arc<AtomicBool>,
-) -> Result<(GbmSurface<()>, GlesCompositor)> {
+) -> Result<(GlesCompositor, GbmSurface<()>)> {
     let surface = gbm
         .create_surface::<()>(
             width,
@@ -946,7 +959,8 @@ fn try_create_surface_and_gles(
             cpu_fallback_active,
         )?
     };
-    Ok((surface, compositor))
+    // Return `compositor` first so tuple unwinding drops it before `surface`.
+    Ok((compositor, surface))
 }
 
 fn reset_sdr_color_pipeline(

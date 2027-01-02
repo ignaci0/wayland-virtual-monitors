@@ -307,6 +307,15 @@ fn spawn_display_runtime(
                 if let Some(snaps) = snaps {
                     if let Err(err) = output.present_snapshots(&snaps) {
                         warn!(display = %thread_id, "present failed: {err:#}");
+                        // Retry automatically after a short backoff so static screens (e.g. lock
+                        // screens after suspend/resume or DPMS wake) recover without waiting for
+                        // new compositor frames.
+                        thread::sleep(Duration::from_millis(100));
+                        let (lock, cvar) = &*dirty_t;
+                        if let Ok(mut d) = lock.lock() {
+                            *d = true;
+                            cvar.notify_one();
+                        }
                     } else {
                         presents_t.fetch_add(1, Ordering::Relaxed);
                     }
