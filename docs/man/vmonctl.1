@@ -83,6 +83,48 @@ uses the format
 (for example:
 .BR "vmonctl apply top=880x720+0+0 bottom=880x720+0+720 main=2560x1440+880+0" ).
 .TP
+.B gpus
+List detected physical DRM GPUs, their connectors, and whether each card/connector is managed (split or 1:1 passthrough), pending release, or unmanaged.
+.TP
+.BI display " SUBCOMMAND"
+Manage per-connector Split / 1:1 Passthrough mode and GPU opt-in/opt-out in your configuration file.
+.I SUBCOMMAND
+is one of:
+.RS
+.TP
+.BI mode " CARD CONNECTOR " "\fBsplit\fP|\fBpassthrough\fP \fR[\fP\-\-config \fIPATH\fP\fR]\fP"
+Set the given DRM card (e.g.\&
+.I card1
+or
+.IR /dev/dri/card1 )
+and connector (e.g.\&
+.IR DP-1 )
+to virtual-monitor
+.B split
+mode or
+.B passthrough
+(1:1) mode.
+.TP
+.BI unmanage " CARD " "\fR[\fP\-\-config \fIPATH\fP\fR]\fP"
+Remove all display entries for
+.I CARD
+from your configuration file (refuses to remove the last remaining managed GPU).
+.RE
+.TP
+.BI save " NAME " "\fR[\fP\fISPEC\fP...\fR] [\fP\-d|\-\-display \fIDISPLAY\fP\fR] [\fP\-\-config \fIPATH\fP\fR]\fP"
+Save a named layout profile into your configuration file.
+Pass explicit
+.RI [ name= ] WxH+X+Y
+specs, or omit
+.I SPEC
+to save the display's current live virtual monitor geometry from
+.BR vmon-presenter (8).
+.TP
+.BI delete " NAME " "\fR[\fP\-d|\-\-display \fIDISPLAY\fP\fR] [\fP\-\-config \fIPATH\fP\fR]\fP"
+Delete a named layout profile from your configuration file (refuses to delete the last remaining layout; automatically reassigns
+.B default_layout
+if the default is deleted).
+.TP
 .B reload
 Reload
 .I /etc/vmon/config.toml

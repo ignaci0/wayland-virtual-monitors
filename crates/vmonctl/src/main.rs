@@ -1,12 +1,16 @@
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use vmon_core::client::VmonClient;
-use vmon_core::config::{VmonConfig, DEFAULT_SOCKET_PATH, MAX_VIRTUAL_OUTPUTS};
-use vmon_core::ipc::{LayoutSummary, SplitDirection};
+use vmon_core::config::{
+    card_basename, is_valid_card_name, is_valid_card_spec, LayoutProfile, VirtualMonitorRect,
+    VmonConfig, DEFAULT_SOCKET_PATH, MAX_VIRTUAL_OUTPUTS,
+};
+use vmon_core::drm_probe::enumerate_physical_gpus;
+use vmon_core::ipc::{find_display_status_index, DisplayStatus, LayoutSummary, SplitDirection};
 use vmon_core::layout::parse_monitor_spec;
 use vmon_core::systemd;
 
@@ -40,6 +44,38 @@ impl From<CliSplitDir> for SplitDirection {
             CliSplitDir::Vertical => SplitDirection::Vertical,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum DisplayMode {
+    /// Virtual monitor splitting enabled
+    Split,
+    /// Single 1:1 full-screen passthrough monitor
+    Passthrough,
+}
+
+#[derive(Debug, Subcommand)]
+enum DisplayCommand {
+    /// Set a GPU connector to Split or 1:1 Passthrough mode in config
+    Mode {
+        /// DRM card name or path (e.g. "card1" or "/dev/dri/card1")
+        card: String,
+        /// DRM connector name (e.g. "DP-1", "HDMI-A-2", "eDP-1")
+        connector: String,
+        /// Target mode: split or passthrough
+        mode: DisplayMode,
+        /// Optional explicit config.toml path (defaults to user config, or /etc/vmon/config.toml as root)
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Remove a GPU card from managed config (refuses to remove the last remaining GPU)
+    Unmanage {
+        /// DRM card name or path (e.g. "card0" or "/dev/dri/card0")
+        card: String,
+        /// Optional explicit config.toml path (defaults to user config, or /etc/vmon/config.toml as root)
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -147,6 +183,37 @@ enum Commands {
         #[arg(short, long)]
         display: Option<String>,
     },
+    /// List detected physical GPUs, connectors, and vmon management status
+    Gpus,
+    /// Manage per-connector Split/Passthrough mode and GPU opt-in/opt-out in config
+    Display {
+        #[command(subcommand)]
+        action: DisplayCommand,
+    },
+    /// Save monitor geometry (explicit specs or current live outputs) as a named layout in config
+    Save {
+        /// Layout profile name to create or overwrite
+        name: String,
+        /// Optional monitor specs in `[name=]WxH+X+Y` format (defaults to current live daemon outputs)
+        specs: Vec<String>,
+        /// Target display ID or connector (e.g. "DP-1", "card1:HDMI-A-2")
+        #[arg(short, long)]
+        display: Option<String>,
+        /// Optional explicit config.toml path (defaults to user config, or /etc/vmon/config.toml as root)
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Delete a named layout profile from config
+    Delete {
+        /// Layout profile name to delete
+        name: String,
+        /// Target display ID or connector (e.g. "DP-1", "card1:HDMI-A-2")
+        #[arg(short, long)]
+        display: Option<String>,
+        /// Optional explicit config.toml path (defaults to user config, or /etc/vmon/config.toml as root)
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Reload config.toml layouts without restarting vmon-presenter
     Reload,
     /// Manage the systemd daemon directly over D-Bus (prompts via Polkit only when required)
@@ -179,6 +246,300 @@ fn load_user_config_if_present() -> Option<(PathBuf, VmonConfig)> {
     }
 }
 
+fn default_write_config_path(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p;
+    }
+    if !systemd::is_root() {
+        if let Some(up) = VmonConfig::user_config_path() {
+            return up;
+        }
+    }
+    VmonConfig::find_default_path()
+}
+
+fn load_config_for_edit(write_path: &Path) -> Result<VmonConfig> {
+    if write_path.exists() {
+        return Ok(VmonConfig::from_file(write_path)?);
+    }
+    let fallback = VmonConfig::find_default_path();
+    VmonConfig::from_file(&fallback).map_err(|e| {
+        anyhow::anyhow!(
+            "failed to read config from {} or {}: {e}",
+            write_path.display(),
+            fallback.display()
+        )
+    })
+}
+
+fn normalize_card_arg(raw: &str) -> Result<(String, String)> {
+    let trimmed = raw.trim();
+    let (card_path, card_name) = if is_valid_card_name(trimmed) {
+        (format!("/dev/dri/{trimmed}"), trimmed.to_string())
+    } else if is_valid_card_spec(trimmed) && trimmed != "auto" {
+        let base = card_basename(trimmed)
+            .ok_or_else(|| anyhow::anyhow!("invalid DRM card specification '{trimmed}'"))?;
+        (trimmed.to_string(), base.to_string())
+    } else {
+        anyhow::bail!(
+            "invalid DRM card '{trimmed}': expected 'card<N>' or '/dev/dri/card<N>'"
+        );
+    };
+    Ok((card_path, card_name))
+}
+
+fn match_user_display_index(
+    ucfg: &VmonConfig,
+    selector: Option<&str>,
+    live_display: Option<&DisplayStatus>,
+) -> Option<usize> {
+    if let Some(sel) = selector {
+        if let Ok(idx) = ucfg.find_display_index(sel) {
+            return Some(idx);
+        }
+    }
+    if let Some(d) = live_display {
+        if let Ok(idx) = ucfg.find_display_index(&d.id) {
+            return Some(idx);
+        }
+        let cbase = card_basename(&d.physical_card);
+        if let Some(idx) = ucfg.displays.iter().position(|cfg_d| {
+            let same_card = cfg_d.card == d.physical_card
+                || (cbase.is_some() && card_basename(&cfg_d.card) == cbase);
+            same_card && cfg_d.connector == d.physical_connector
+        }) {
+            return Some(idx);
+        }
+        if ucfg.displays.len() == 1
+            && ucfg.displays[0].card == "auto"
+            && ucfg.displays[0].connector == "auto"
+        {
+            return Some(0);
+        }
+    }
+    if selector.is_none() && ucfg.displays.len() == 1 {
+        return Some(0);
+    }
+    None
+}
+
+fn resolve_live_display<'a>(
+    displays: &'a [DisplayStatus],
+    selector: Option<&str>,
+) -> Result<Option<&'a DisplayStatus>> {
+    match selector {
+        Some(sel) => {
+            let idx = find_display_status_index(displays, sel)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(Some(&displays[idx]))
+        }
+        None => Ok(displays.first()),
+    }
+}
+
+fn set_display_mode_in_config(
+    write_path: &Path,
+    card_arg: &str,
+    connector: &str,
+    passthrough: bool,
+    live_primary: Option<(&str, &str)>,
+) -> Result<String> {
+    let (card_path, card_name) = normalize_card_arg(card_arg)?;
+    let conn = connector.trim();
+    if conn.is_empty() {
+        anyhow::bail!("connector name cannot be empty");
+    }
+    let mut cfg = load_config_for_edit(write_path)?;
+    if let Some((p_card, p_conn)) = live_primary {
+        if p_card != "auto" && p_conn != "auto" {
+            cfg.materialize_auto_display(p_card, p_conn);
+        }
+    }
+    let disp = cfg.find_or_insert_display_mut(&card_path, conn, None);
+    disp.card = card_path.clone();
+    disp.connector = conn.to_string();
+    if disp.id.is_none() || disp.id.as_deref() == Some("primary") {
+        disp.id = Some(format!("{card_name}:{conn}"));
+    }
+    disp.passthrough = passthrough;
+    if passthrough {
+        if disp.layouts.is_empty() {
+            disp.layouts.insert(
+                "fullscreen".to_string(),
+                LayoutProfile {
+                    description: "1:1 passthrough".to_string(),
+                    monitors: vec![VirtualMonitorRect {
+                        name: "main".to_string(),
+                        x: 0,
+                        y: 0,
+                        width: 0,
+                        height: 0,
+                        refresh_hz: 0,
+                    }],
+                },
+            );
+            disp.default_layout = "fullscreen".to_string();
+            disp.virtual_driver.max_outputs = 1;
+        }
+    } else if disp.virtual_driver.max_outputs < 2 {
+        disp.virtual_driver.max_outputs = 4;
+    }
+    cfg.save_to_file(write_path)?;
+    let mode_label = if passthrough {
+        "1:1 passthrough"
+    } else {
+        "split"
+    };
+    Ok(format!(
+        "Set {conn} ({card_path}) to {mode_label} in {}.",
+        write_path.display()
+    ))
+}
+
+fn unmanage_card_in_config(write_path: &Path, card_arg: &str) -> Result<String> {
+    let (_card_path, card_name) = normalize_card_arg(card_arg)?;
+    let mut cfg = load_config_for_edit(write_path)?;
+    let before = cfg.displays.len();
+    cfg.displays
+        .retain(|d| card_basename(&d.card) != Some(card_name.as_str()));
+    if cfg.displays.len() == before {
+        anyhow::bail!(
+            "{card_name} is not explicitly listed in {} (may be selected via card = \"auto\")",
+            write_path.display()
+        );
+    }
+    if cfg.displays.is_empty() {
+        anyhow::bail!(
+            "cannot unmanage the last remaining GPU card ({card_name}); use 'vmonctl system test-stop' or 'vmonctl system uninstall' instead"
+        );
+    }
+    cfg.save_to_file(write_path)?;
+    Ok(format!(
+        "Removed {card_name} from {}. Run 'vmonctl system sync-config' and reboot to return it to your desktop compositor.",
+        write_path.display()
+    ))
+}
+
+fn save_layout_in_config(
+    write_path: &Path,
+    name: &str,
+    monitors: Vec<VirtualMonitorRect>,
+    selector: Option<&str>,
+    live_display: Option<&DisplayStatus>,
+) -> Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("layout name cannot be empty");
+    }
+    if monitors.is_empty() {
+        anyhow::bail!("layout '{trimmed}' must contain at least one monitor");
+    }
+    if monitors.len() > MAX_VIRTUAL_OUTPUTS as usize {
+        anyhow::bail!(
+            "cannot save {} virtual monitors: Hermes-KMS supports at most {MAX_VIRTUAL_OUTPUTS} per card",
+            monitors.len()
+        );
+    }
+    let mut seen_names = HashSet::new();
+    for (i, m) in monitors.iter().enumerate() {
+        let mn = m.name.trim();
+        if mn.is_empty() {
+            anyhow::bail!("monitor #{} name cannot be empty", i + 1);
+        }
+        if !seen_names.insert(mn) {
+            anyhow::bail!("duplicate monitor name '{mn}'");
+        }
+    }
+
+    let mut cfg = load_config_for_edit(write_path)?;
+    if let Some(d) = live_display {
+        if d.physical_card != "auto" && d.physical_connector != "auto" {
+            cfg.materialize_auto_display(&d.physical_card, &d.physical_connector);
+        }
+    }
+
+    let disp_idx = match_user_display_index(&cfg, selector, live_display).ok_or_else(|| {
+        if let Some(sel) = selector {
+            anyhow::anyhow!("display '{sel}' not found in {}", write_path.display())
+        } else {
+            anyhow::anyhow!(
+                "multiple displays configured in {}; specify --display <ID>",
+                write_path.display()
+            )
+        }
+    })?;
+    let disp = &mut cfg.displays[disp_idx];
+    let limit = disp.virtual_driver.max_outputs.clamp(1, MAX_VIRTUAL_OUTPUTS) as usize;
+    if monitors.len() > limit {
+        anyhow::bail!(
+            "layout has {} monitors, exceeding display max_outputs={limit}",
+            monitors.len()
+        );
+    }
+    let prof = LayoutProfile {
+        description: format!("{} monitors", monitors.len()),
+        monitors,
+    };
+    disp.layouts.insert(trimmed.to_string(), prof);
+    if !disp.layout_order.is_empty() && !disp.layout_order.iter().any(|n| n == trimmed) {
+        disp.layout_order.push(trimmed.to_string());
+    }
+    let disp_label = disp.effective_id(disp_idx);
+    cfg.save_to_file(write_path)?;
+    Ok(format!(
+        "Saved layout '{trimmed}' for {disp_label} to {}.",
+        write_path.display()
+    ))
+}
+
+fn delete_layout_in_config(
+    write_path: &Path,
+    name: &str,
+    selector: Option<&str>,
+    live_display: Option<&DisplayStatus>,
+) -> Result<String> {
+    let trimmed = name.trim();
+    let mut cfg = load_config_for_edit(write_path)?;
+    let disp_idx = match_user_display_index(&cfg, selector, live_display).ok_or_else(|| {
+        if let Some(sel) = selector {
+            anyhow::anyhow!("display '{sel}' not found in {}", write_path.display())
+        } else {
+            anyhow::anyhow!(
+                "multiple displays configured in {}; specify --display <ID>",
+                write_path.display()
+            )
+        }
+    })?;
+    let disp = &mut cfg.displays[disp_idx];
+    if !disp.layouts.contains_key(trimmed) {
+        anyhow::bail!(
+            "layout '{trimmed}' not found for display '{}' in {}",
+            disp.effective_id(disp_idx),
+            write_path.display()
+        );
+    }
+    if disp.layouts.len() <= 1 {
+        anyhow::bail!("cannot delete the last remaining layout '{trimmed}'");
+    }
+    if disp.default_layout == trimmed {
+        if let Some(next_def) = disp
+            .ordered_layout_names()
+            .into_iter()
+            .find(|n| n != trimmed)
+        {
+            disp.default_layout = next_def;
+        }
+    }
+    disp.layouts.remove(trimmed);
+    disp.layout_order.retain(|n| n != trimmed);
+    let disp_label = disp.effective_id(disp_idx);
+    cfg.save_to_file(write_path)?;
+    Ok(format!(
+        "Deleted layout '{trimmed}' from {disp_label} in {}.",
+        write_path.display()
+    ))
+}
+
 fn try_reload_daemon(client: &VmonClient) {
     match client.reload_config() {
         Ok(msg) => println!("{msg}"),
@@ -193,6 +554,11 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Status => {
             let st = client.status()?;
+            if st.displays.is_empty() {
+                println!(
+                    "vmon-presenter is running, but no physical displays are currently connected."
+                );
+            }
             for (i, d) in st.displays.iter().enumerate() {
                 if i > 0 {
                     println!();
@@ -247,22 +613,13 @@ fn main() -> Result<()> {
         Commands::List { display } => {
             let (active, daemon_layouts) = client.list_layouts_for(display.as_deref())?;
             let user_cfg = load_user_config_if_present();
-            let (phys_w, phys_h, target_disp_id) = match client.status() {
-                Ok(st) => {
-                    let matched = display
-                        .as_deref()
-                        .and_then(|sel| {
-                            st.displays
-                                .iter()
-                                .find(|d| d.id == sel || d.physical_connector == sel)
-                        })
-                        .or_else(|| st.displays.first());
-                    matched
-                        .map(|d| (d.physical_width, d.physical_height, Some(d.id.clone())))
-                        .unwrap_or((0, 0, display.clone()))
-                }
-                Err(_) => (0, 0, display.clone()),
-            };
+            let live_status = client.status().ok();
+            let matched_live = live_status
+                .as_ref()
+                .and_then(|st| resolve_live_display(&st.displays, display.as_deref()).ok().flatten());
+            let (phys_w, phys_h, target_disp_id) = matched_live
+                .map(|d| (d.physical_width, d.physical_height, Some(d.id.clone())))
+                .unwrap_or((0, 0, display.clone()));
 
             let daemon_map: BTreeMap<&str, &LayoutSummary> = daemon_layouts
                 .iter()
@@ -277,17 +634,8 @@ fn main() -> Result<()> {
             let mut out_of_sync = false;
 
             if let Some((_, ref ucfg)) = user_cfg {
-                let udisp = target_disp_id
-                    .as_deref()
-                    .and_then(|sel| ucfg.find_display_index(sel).ok())
-                    .map(|idx| &ucfg.displays[idx])
-                    .or_else(|| {
-                        if ucfg.displays.len() == 1 {
-                            ucfg.displays.first()
-                        } else {
-                            None
-                        }
-                    });
+                let udisp = match_user_display_index(ucfg, display.as_deref(), matched_live)
+                    .map(|idx| &ucfg.displays[idx]);
                 if let Some(udisp) = udisp {
                     for name in udisp.ordered_layout_names() {
                         if !seen.insert(name.clone()) {
@@ -351,25 +699,15 @@ fn main() -> Result<()> {
                 .map(|(_, ls)| ls);
             if let Some((ref upath, ref ucfg)) = user_cfg {
                 let st = client.status().ok();
-                let target_idx = display
-                    .as_deref()
-                    .and_then(|sel| ucfg.find_display_index(sel).ok())
-                    .or_else(|| (ucfg.displays.len() == 1).then_some(0));
+                let live_disp = match st.as_ref() {
+                    Some(s) => resolve_live_display(&s.displays, display.as_deref())?,
+                    None => None,
+                };
+                let target_idx = match_user_display_index(ucfg, display.as_deref(), live_disp);
                 if let Some(idx) = target_idx {
                     let udisp = &ucfg.displays[idx];
                     if let Some(raw_prof) = udisp.layouts.get(&name) {
-                        let (pw, ph) = st
-                            .as_ref()
-                            .and_then(|s| {
-                                display
-                                    .as_deref()
-                                    .and_then(|sel| {
-                                        s.displays
-                                            .iter()
-                                            .find(|d| d.id == sel || d.physical_connector == sel)
-                                    })
-                                    .or_else(|| s.displays.first())
-                            })
+                        let (pw, ph) = live_disp
                             .map(|d| (d.physical_width, d.physical_height))
                             .unwrap_or((0, 0));
                         let resolved = raw_prof.resolved(pw, ph);
@@ -429,6 +767,209 @@ fn main() -> Result<()> {
                 "{}",
                 client.apply_custom_for(monitors, None, display.as_deref())?
             );
+        }
+        Commands::Gpus => {
+            let gpus = enumerate_physical_gpus();
+            if gpus.is_empty() {
+                println!("No physical DRM GPUs detected under /sys/class/drm.");
+                return Ok(());
+            }
+            let live_status = client.status().ok();
+            let active_cfg = VmonConfig::from_file(VmonConfig::find_default_path()).ok();
+            let mut live_cards: HashSet<String> = HashSet::new();
+            if let Some(ref st) = live_status {
+                for d in &st.displays {
+                    if let Some(b) = card_basename(&d.physical_card) {
+                        live_cards.insert(b.to_string());
+                    }
+                }
+            }
+            let mut cfg_cards: HashSet<String> = HashSet::new();
+            let mut has_auto = false;
+            if let Some(ref cfg) = active_cfg {
+                for d in &cfg.displays {
+                    if d.card == "auto" {
+                        has_auto = true;
+                    }
+                    if let Some(b) = card_basename(&d.card) {
+                        cfg_cards.insert(b.to_string());
+                    }
+                }
+            }
+            for (idx, gpu) in gpus.iter().enumerate() {
+                if idx > 0 {
+                    println!();
+                }
+                let in_live = live_cards.contains(&gpu.card_name);
+                let in_cfg = cfg_cards.contains(&gpu.card_name);
+                let mgmt = if in_live && (in_cfg || has_auto) {
+                    "managed (live)"
+                } else if in_live {
+                    "pending release (reboot to release)"
+                } else if in_cfg {
+                    "managed (in config)"
+                } else {
+                    "unmanaged"
+                };
+                println!("{} ({}) — {}  [{}]", gpu.card_name, gpu.card_path, gpu.label, mgmt);
+                for conn in &gpu.connectors {
+                    let state = if !conn.connected {
+                        "disconnected".to_string()
+                    } else if let Some(d) = live_status.as_ref().and_then(|st| {
+                        st.displays.iter().find(|d| {
+                            card_basename(&d.physical_card) == Some(gpu.card_name.as_str())
+                                && d.physical_connector == conn.name
+                        })
+                    }) {
+                        let mode = if d.passthrough {
+                            "passthrough (1:1)"
+                        } else {
+                            "split"
+                        };
+                        format!(
+                            "connected • {}x{}@{}Hz • {} (active: {})",
+                            d.physical_width,
+                            d.physical_height,
+                            d.physical_refresh_hz,
+                            mode,
+                            d.active_layout
+                        )
+                    } else if let Some(cfg_d) = active_cfg.as_ref().and_then(|cfg| {
+                        cfg.displays.iter().find(|d| {
+                            card_basename(&d.card) == Some(gpu.card_name.as_str())
+                                && d.connector == conn.name
+                        })
+                    }) {
+                        let mode = if cfg_d.passthrough {
+                            "passthrough (1:1)"
+                        } else {
+                            "split"
+                        };
+                        format!("connected • configured ({mode})")
+                    } else {
+                        "connected • unmanaged".to_string()
+                    };
+                    println!("  {:<12} {state}", conn.name);
+                }
+            }
+        }
+        Commands::Display { action } => match action {
+            DisplayCommand::Mode {
+                card,
+                connector,
+                mode,
+                config,
+            } => {
+                let write_path = default_write_config_path(config);
+                let live_status = client.status().ok();
+                let live_primary = live_status
+                    .as_ref()
+                    .and_then(|st| st.displays.first())
+                    .map(|d| (d.physical_card.as_str(), d.physical_connector.as_str()));
+                let msg = set_display_mode_in_config(
+                    &write_path,
+                    &card,
+                    &connector,
+                    mode == DisplayMode::Passthrough,
+                    live_primary,
+                )?;
+                println!("{msg}");
+                if write_path == Path::new(systemd::SYSTEM_CONFIG_PATH) {
+                    try_reload_daemon(&client);
+                } else if !systemd::is_root() {
+                    println!(
+                        "Note: run 'vmonctl system sync-config' to apply changes to {}.",
+                        systemd::SYSTEM_CONFIG_PATH
+                    );
+                }
+            }
+            DisplayCommand::Unmanage { card, config } => {
+                let write_path = default_write_config_path(config);
+                let msg = unmanage_card_in_config(&write_path, &card)?;
+                println!("{msg}");
+                if write_path == Path::new(systemd::SYSTEM_CONFIG_PATH) {
+                    try_reload_daemon(&client);
+                }
+            }
+        },
+        Commands::Save {
+            name,
+            specs,
+            display,
+            config,
+        } => {
+            let write_path = default_write_config_path(config);
+            let live_status = client.status().ok();
+            let live_disp = match live_status.as_ref() {
+                Some(st) => resolve_live_display(&st.displays, display.as_deref())?,
+                None => None,
+            };
+            let monitors = if !specs.is_empty() {
+                if specs.len() > MAX_VIRTUAL_OUTPUTS as usize {
+                    anyhow::bail!(
+                        "cannot save {} virtual monitors: Hermes-KMS supports at most {MAX_VIRTUAL_OUTPUTS} virtual monitors per card",
+                        specs.len()
+                    );
+                }
+                specs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| parse_monitor_spec(s, i))
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                let d = live_disp.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no monitor specs provided and could not query live outputs from vmon-presenter; pass explicit WxH+X+Y specs or start vmon-presenter"
+                    )
+                })?;
+                if d.outputs.is_empty() {
+                    anyhow::bail!("display '{}' currently has no active virtual outputs", d.id);
+                }
+                d.outputs.iter().map(|o| o.rect.clone()).collect()
+            };
+            let msg = save_layout_in_config(
+                &write_path,
+                &name,
+                monitors,
+                display.as_deref(),
+                live_disp,
+            )?;
+            println!("{msg}");
+            if write_path == Path::new(systemd::SYSTEM_CONFIG_PATH) {
+                try_reload_daemon(&client);
+            } else if !systemd::is_root() {
+                println!(
+                    "Note: run 'vmonctl system sync-config' to sync to {}.",
+                    systemd::SYSTEM_CONFIG_PATH
+                );
+            }
+        }
+        Commands::Delete {
+            name,
+            display,
+            config,
+        } => {
+            let write_path = default_write_config_path(config);
+            let live_status = client.status().ok();
+            let live_disp = match live_status.as_ref() {
+                Some(st) => resolve_live_display(&st.displays, display.as_deref())?,
+                None => None,
+            };
+            let msg = delete_layout_in_config(
+                &write_path,
+                &name,
+                display.as_deref(),
+                live_disp,
+            )?;
+            println!("{msg}");
+            if write_path == Path::new(systemd::SYSTEM_CONFIG_PATH) {
+                try_reload_daemon(&client);
+            } else if !systemd::is_root() {
+                println!(
+                    "Note: run 'vmonctl system sync-config' to sync to {}.",
+                    systemd::SYSTEM_CONFIG_PATH
+                );
+            }
         }
         Commands::Reload => {
             println!("{}", client.reload_config()?);
@@ -519,11 +1060,23 @@ fn main() -> Result<()> {
                         "not installed"
                     }
                 );
-                let cards = systemd::detect_physical_card_names(
-                    VmonConfig::user_config_path().as_deref(),
-                );
-                if !cards.is_empty() {
-                    println!("Isolated GPU(s):    {}", cards.join(", "));
+                let isolated_cards = systemd::read_isolated_cards_from_udev_rules();
+                if !isolated_cards.is_empty() {
+                    println!("Isolated GPU(s):    {}", isolated_cards.join(", "));
+                } else {
+                    let fallback_cfg = VmonConfig::user_config_path()
+                        .filter(|p| p.exists())
+                        .or_else(|| {
+                            let sys = PathBuf::from(systemd::SYSTEM_CONFIG_PATH);
+                            sys.exists().then_some(sys)
+                        });
+                    let cards = systemd::detect_physical_card_names(fallback_cfg.as_deref());
+                    if !cards.is_empty() {
+                        println!(
+                            "Target GPU(s):      {} (no udev isolation rule active)",
+                            cards.join(", ")
+                        );
+                    }
                 }
                 if let Some(upath) = VmonConfig::user_config_path() {
                     if upath.exists() {
@@ -813,5 +1366,131 @@ mod tests {
                 unit: Some(_),
             }
         ));
+    }
+
+    #[test]
+    fn cli_parity_subcommands_parse_correctly() {
+        assert!(matches!(
+            Cli::try_parse_from(["vmonctl", "gpus"]).unwrap().command,
+            Commands::Gpus
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["vmonctl", "display", "mode", "card1", "DP-1", "passthrough"])
+                .unwrap()
+                .command,
+            Commands::Display {
+                action: DisplayCommand::Mode {
+                    mode: DisplayMode::Passthrough,
+                    ..
+                }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["vmonctl", "display", "unmanage", "/dev/dri/card0"])
+                .unwrap()
+                .command,
+            Commands::Display {
+                action: DisplayCommand::Unmanage { .. }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "vmonctl",
+                "save",
+                "coding",
+                "left=880x1440+0+0",
+                "right=2560x1440+880+0",
+                "-d",
+                "card1:DP-1",
+            ])
+            .unwrap()
+            .command,
+            Commands::Save { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["vmonctl", "delete", "coding", "-d", "DP-1"])
+                .unwrap()
+                .command,
+            Commands::Delete { .. }
+        ));
+    }
+
+    #[test]
+    fn display_mode_unmanage_save_and_delete_config_helpers_work() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "vmonctl-test-{}-{nanos}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, include_str!("../../../config/default.toml")).unwrap();
+
+        // Opting in a second GPU materializes the auto primary display instead of overwriting it.
+        set_display_mode_in_config(
+            &path,
+            "card0",
+            "eDP-1",
+            true,
+            Some(("/dev/dri/card1", "HDMI-A-2")),
+        )
+        .unwrap();
+        let cfg = VmonConfig::from_file(&path).unwrap();
+        assert_eq!(cfg.displays.len(), 2);
+        assert_eq!(cfg.displays[0].card, "/dev/dri/card1");
+        assert_eq!(cfg.displays[1].card, "/dev/dri/card0");
+        assert!(cfg.displays[1].passthrough);
+
+        // Multi-display live lookup resolves primary display when selector is omitted.
+        let live_primary = DisplayStatus {
+            id: "card1:HDMI-A-2".into(),
+            physical_card: "/dev/dri/card1".into(),
+            physical_connector: "HDMI-A-2".into(),
+            physical_width: 3440,
+            physical_height: 1440,
+            physical_refresh_hz: 100,
+            passthrough: false,
+            cpu_fallback_active: false,
+            hermes_card: "/dev/dri/card2".into(),
+            hermes_render_node: "/dev/dri/renderD129".into(),
+            active_layout: "fullscreen".into(),
+            max_outputs: 4,
+            presents_total: 0,
+            outputs: vec![],
+        };
+        assert_eq!(
+            match_user_display_index(&cfg, None, Some(&live_primary)),
+            Some(0)
+        );
+
+        // Save a new layout onto the primary display, then delete it.
+        save_layout_in_config(
+            &path,
+            "custom-split",
+            vec![
+                parse_monitor_spec("left=1720x1440+0+0", 0).unwrap(),
+                parse_monitor_spec("right=1720x1440+1720+0", 1).unwrap(),
+            ],
+            None,
+            Some(&live_primary),
+        )
+        .unwrap();
+        let cfg2 = VmonConfig::from_file(&path).unwrap();
+        assert!(cfg2.displays[0].layouts.contains_key("custom-split"));
+
+        delete_layout_in_config(&path, "custom-split", Some("card1:HDMI-A-2"), None).unwrap();
+        let cfg3 = VmonConfig::from_file(&path).unwrap();
+        assert!(!cfg3.displays[0].layouts.contains_key("custom-split"));
+
+        // Unmanage second card succeeds; unmanaging the last remaining card is refused.
+        unmanage_card_in_config(&path, "/dev/dri/card0").unwrap();
+        assert!(unmanage_card_in_config(&path, "card1").is_err());
+
+        // Invalid card specs are rejected.
+        assert!(set_display_mode_in_config(&path, "card1\", evil", "DP-1", false, None).is_err());
+
+        let _ = std::fs::remove_file(&path);
     }
 }
