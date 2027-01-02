@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
@@ -54,7 +54,9 @@ struct Args {
 struct DisplayRuntime {
     id: String,
     config: DisplayConfig,
+    live_configfs_group: String,
     passthrough: bool,
+    auto_passthrough: bool,
     active_layout: String,
     phys_info: PhysicalInfo,
     hermes: Arc<Mutex<HermesBackend>>,
@@ -202,6 +204,7 @@ fn unique_runtime_id(existing: &BTreeMap<String, DisplayRuntime>, preferred: Str
     preferred
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_display_runtime(
     id: String,
     cfg: DisplayConfig,
@@ -209,33 +212,33 @@ fn spawn_display_runtime(
     gpu: Arc<GpuDevice>,
     initial_layout_name: &str,
     passthrough: bool,
+    auto_passthrough: bool,
     global_running: Arc<AtomicBool>,
 ) -> Result<DisplayRuntime> {
     let reservation = PhysicalOutputReservation::reserve(gpu, &cfg)?;
     let phys_info = reservation.info.clone();
 
     let driver_cfg = cfg.resolved_driver_config(cfg_idx);
+    let live_configfs_group = driver_cfg.configfs_group.clone();
     let phys_mm = (phys_info.width_mm > 0 && phys_info.height_mm > 0)
         .then_some((phys_info.width_mm, phys_info.height_mm));
 
     let dirty_signal = Arc::new((Mutex::new(true), Condvar::new()));
     let mut hermes = HermesBackend::init(&driver_cfg, phys_mm, Arc::clone(&dirty_signal))?;
 
-    let (active_layout_name, raw_profile) = if passthrough {
-        (
-            "fullscreen".to_string(),
-            LayoutProfile {
-                description: "1:1 passthrough".to_string(),
-                monitors: vec![VirtualMonitorRect {
-                    name: "main".to_string(),
-                    x: 0,
-                    y: 0,
-                    width: 0,
-                    height: 0,
-                    refresh_hz: 0,
-                }],
-            },
-        )
+    let fullscreen_fallback = LayoutProfile {
+        description: "1:1 fullscreen".to_string(),
+        monitors: vec![VirtualMonitorRect {
+            name: "main".to_string(),
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+            refresh_hz: 0,
+        }],
+    };
+    let (mut active_layout_name, raw_profile) = if passthrough {
+        ("fullscreen".to_string(), fullscreen_fallback.clone())
     } else {
         (
             initial_layout_name.to_string(),
@@ -247,7 +250,22 @@ fn spawn_display_runtime(
                 })?,
         )
     };
-    let layout_profile = raw_profile.resolved(phys_info.width, phys_info.height);
+    let mut layout_profile = raw_profile.resolved(phys_info.width, phys_info.height);
+    if let Err(err) = cfg.validate_layout(
+        &active_layout_name,
+        &layout_profile,
+        phys_info.width,
+        phys_info.height,
+    ) {
+        warn!(
+            display = %id,
+            layout = %active_layout_name,
+            mode = format!("{}x{}", phys_info.width, phys_info.height),
+            "initial layout invalid for probed physical resolution ({err}); falling back to fullscreen"
+        );
+        active_layout_name = "fullscreen".to_string();
+        layout_profile = fullscreen_fallback.resolved(phys_info.width, phys_info.height);
+    }
     hermes.apply_layout(&layout_profile, phys_info.refresh_hz)?;
 
     let hermes = Arc::new(Mutex::new(hermes));
@@ -349,7 +367,9 @@ fn spawn_display_runtime(
     Ok(DisplayRuntime {
         id,
         config: cfg,
+        live_configfs_group,
         passthrough,
+        auto_passthrough,
         active_layout: active_layout_name,
         phys_info,
         hermes,
@@ -379,7 +399,18 @@ fn find_matching_configured_display(
     None
 }
 
-fn reconcile_hotplug(shared: &Arc<Mutex<DaemonState>>, global_running: &Arc<AtomicBool>) {
+fn reconcile_hotplug(
+    shared: &Arc<Mutex<DaemonState>>,
+    topology_lock: &Arc<Mutex<()>>,
+    global_running: &Arc<AtomicBool>,
+) {
+    let Ok(_topo_guard) = topology_lock.lock() else {
+        return;
+    };
+    reconcile_hotplug_locked(shared, global_running);
+}
+
+fn reconcile_hotplug_locked(shared: &Arc<Mutex<DaemonState>>, global_running: &Arc<AtomicBool>) {
     // Gather open GPUs and configured displays without holding the lock across DRM probes.
     let (mut gpus, config) = {
         let Ok(state) = shared.lock() else {
@@ -468,18 +499,18 @@ fn reconcile_hotplug(shared: &Arc<Mutex<DaemonState>>, global_running: &Arc<Atom
             if active_conns.contains(&conn.name) {
                 continue;
             }
-            let (cfg_idx, disp_cfg, passthrough, preferred_id) =
+            let (cfg_idx, disp_cfg, passthrough, auto_pt, preferred_id) =
                 if let Some((idx, mut matched)) =
                     find_matching_configured_display(&config, &card_path, &conn.name)
                 {
                     let id = matched.effective_id(idx);
                     matched.card = card_path.clone();
                     let is_pt = matched.passthrough;
-                    (idx, matched, is_pt, id)
+                    (idx, matched, is_pt, false, id)
                 } else if config.auto_passthrough_siblings {
                     let pt = DisplayConfig::passthrough_for(&card_path, &conn.name);
                     let id = pt.effective_id(0);
-                    (0, pt, true, id)
+                    (0, pt, true, true, id)
                 } else {
                     continue;
                 };
@@ -498,6 +529,7 @@ fn reconcile_hotplug(shared: &Arc<Mutex<DaemonState>>, global_running: &Arc<Atom
                 Arc::clone(&gpu),
                 &initial_layout,
                 passthrough,
+                auto_pt,
                 Arc::clone(global_running),
             ) {
                 Ok(runtime) => {
@@ -518,8 +550,19 @@ fn reconcile_hotplug(shared: &Arc<Mutex<DaemonState>>, global_running: &Arc<Atom
     }
 }
 
+fn is_drm_hotplug_uevent(msg: &str) -> bool {
+    if !msg.contains("SUBSYSTEM=drm") {
+        return false;
+    }
+    msg.contains("HOTPLUG=1")
+        || msg.contains("ACTION=add")
+        || msg.contains("ACTION=remove")
+        || msg.contains("ACTION=change")
+}
+
 fn spawn_hotplug_monitor(
     shared: Arc<Mutex<DaemonState>>,
+    topology_lock: Arc<Mutex<()>>,
     running: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
@@ -529,27 +572,50 @@ fn spawn_hotplug_monitor(
             // fall back to lightweight periodic scanning if unavailable.
             let nl_fd = open_uevent_netlink_socket();
             let mut buf = [0u8; 4096];
+            const PERIODIC_INTERVAL: Duration = Duration::from_millis(1500);
+            let mut next_periodic = Instant::now() + PERIODIC_INTERVAL;
 
             while running.load(Ordering::Relaxed) {
                 let should_scan = if let Some(fd) = nl_fd {
+                    let remaining = next_periodic
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .clamp(1, 1500) as libc::c_int;
                     let mut pfd = libc::pollfd {
                         fd,
                         events: libc::POLLIN,
                         revents: 0,
                     };
-                    let rc = unsafe { libc::poll(&mut pfd, 1, 1500) };
+                    let rc = unsafe { libc::poll(&mut pfd, 1, remaining) };
+                    let mut drm_event = false;
                     if rc > 0 {
-                        let n = unsafe {
-                            libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0)
-                        };
-                        if n > 0 {
-                            let msg = String::from_utf8_lossy(&buf[..n as usize]);
-                            msg.contains("SUBSYSTEM=drm") && msg.contains("HOTPLUG=1")
-                        } else {
-                            false
+                        // Drain all queued uevents so hotplug bursts coalesce into one scan
+                        // and non-DRM uevents never starve the periodic rescan timer.
+                        loop {
+                            let n = unsafe {
+                                libc::recv(
+                                    fd,
+                                    buf.as_mut_ptr() as *mut libc::c_void,
+                                    buf.len(),
+                                    libc::MSG_DONTWAIT,
+                                )
+                            };
+                            if n > 0 {
+                                let msg = String::from_utf8_lossy(&buf[..n as usize]);
+                                if is_drm_hotplug_uevent(&msg) {
+                                    drm_event = true;
+                                }
+                            } else {
+                                break;
+                            }
                         }
+                    }
+                    let periodic_due = Instant::now() >= next_periodic;
+                    if drm_event || periodic_due {
+                        next_periodic = Instant::now() + PERIODIC_INTERVAL;
+                        true
                     } else {
-                        rc == 0 // periodic safety rescan
+                        false
                     }
                 } else {
                     thread::sleep(Duration::from_millis(1000));
@@ -561,7 +627,7 @@ fn spawn_hotplug_monitor(
                 }
                 if should_scan {
                     debug!("reconciling physical display hotplug state");
-                    reconcile_hotplug(&shared, &running);
+                    reconcile_hotplug(&shared, &topology_lock, &running);
                 }
             }
 
@@ -699,6 +765,7 @@ fn main() -> Result<()> {
             gpu,
             initial_layout,
             is_pt,
+            false,
             Arc::clone(&running),
         ) {
             Ok(runtime) => {
@@ -740,6 +807,7 @@ fn main() -> Result<()> {
                     Arc::clone(&gpu),
                     "fullscreen",
                     true,
+                    true,
                     Arc::clone(&running),
                 ) {
                     Ok(runtime) => {
@@ -775,14 +843,20 @@ fn main() -> Result<()> {
         displays,
         display_order,
     }));
+    let topology_lock = Arc::new(Mutex::new(()));
 
     let ipc_socket_path = PathBuf::from(&config.socket_path);
     let ipc_thread = spawn_ipc_server(
         ipc_socket_path.clone(),
         Arc::clone(&shared),
+        Arc::clone(&topology_lock),
         Arc::clone(&running),
     )?;
-    let hotplug_thread = spawn_hotplug_monitor(Arc::clone(&shared), Arc::clone(&running));
+    let hotplug_thread = spawn_hotplug_monitor(
+        Arc::clone(&shared),
+        Arc::clone(&topology_lock),
+        Arc::clone(&running),
+    );
 
     info!(
         socket = %ipc_socket_path.display(),
@@ -841,7 +915,7 @@ fn is_peer_authorized(stream: &UnixStream) -> bool {
         return true;
     }
     if let Some(vmon_gid) = lookup_group_gid("vmon") {
-        if cred.gid == vmon_gid {
+        if peer_in_group(cred.pid, cred.gid, vmon_gid) {
             return true;
         }
     }
@@ -853,13 +927,54 @@ fn is_peer_authorized(stream: &UnixStream) -> bool {
     false
 }
 
+fn peer_in_group(pid: libc::pid_t, primary_gid: u32, target_gid: u32) -> bool {
+    if primary_gid == target_gid {
+        return true;
+    }
+    if pid <= 0 {
+        return false;
+    }
+    let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return false;
+    };
+    parse_proc_status_groups(&status).contains(&target_gid)
+}
+
+fn parse_proc_status_groups(status: &str) -> Vec<u32> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Groups:"))
+        .map(|rest| {
+            rest.split_whitespace()
+                .filter_map(|tok| tok.parse::<u32>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn lookup_group_gid(group_name: &str) -> Option<u32> {
     let cname = std::ffi::CString::new(group_name).ok()?;
-    let gr = unsafe { libc::getgrnam(cname.as_ptr()) };
-    if gr.is_null() {
-        None
-    } else {
-        Some(unsafe { (*gr).gr_gid })
+    let mut grp: libc::group = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::group = std::ptr::null_mut();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let rc = unsafe {
+            libc::getgrnam_r(
+                cname.as_ptr(),
+                &mut grp,
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 65536 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        return Some(grp.gr_gid);
     }
 }
 
@@ -880,6 +995,7 @@ fn active_seat0_uid() -> Option<u32> {
 fn spawn_ipc_server(
     socket_path: PathBuf,
     shared: Arc<Mutex<DaemonState>>,
+    topology_lock: Arc<Mutex<()>>,
     running: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>> {
     if let Some(parent) = socket_path.parent() {
@@ -905,17 +1021,12 @@ fn spawn_ipc_server(
         .set_nonblocking(true)
         .context("set IPC socket non-blocking")?;
 
+    // Keep the socket connectable by local users so `SO_PEERCRED` (root, self, `vmon` primary
+    // or supplementary group, or active `seat0` user) enforces authorization consistently.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Some(gid) = lookup_group_gid("vmon") {
-            if let Ok(cpath) = std::ffi::CString::new(socket_path.to_string_lossy().as_bytes()) {
-                let _ = unsafe { libc::chown(cpath.as_ptr(), u32::MAX, gid) };
-            }
-            let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o660));
-        } else {
-            let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o666));
-        }
+        let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o666));
     }
 
     let active_clients = Arc::new(AtomicUsize::new(0));
@@ -953,13 +1064,16 @@ fn spawn_ipc_server(
                         }
 
                         let shared_c = Arc::clone(&shared);
+                        let topo_c = Arc::clone(&topology_lock);
                         let running_c = Arc::clone(&running);
                         let active_c = Arc::clone(&active_clients);
                         let spawn_res = thread::Builder::new()
                             .name("vmon-ipc-conn".to_string())
                             .spawn(move || {
                                 let resp = match read_message::<_, IpcRequest>(&mut stream) {
-                                    Ok(req) => handle_ipc_request(req, &shared_c, &running_c),
+                                    Ok(req) => {
+                                        handle_ipc_request(req, &shared_c, &topo_c, &running_c)
+                                    }
                                     Err(err) => IpcResponse::Error {
                                         message: format!("bad request: {err}"),
                                     },
@@ -991,11 +1105,16 @@ fn spawn_ipc_server(
 
 fn display_needs_hot_restart(
     old_cfg: &DisplayConfig,
+    live_configfs_group: &str,
     live_output_count: u32,
     old_passthrough: bool,
     new_cfg: &DisplayConfig,
+    new_cfg_idx: usize,
 ) -> Vec<&'static str> {
     let mut reasons = Vec::new();
+    if new_cfg.effective_configfs_group(new_cfg_idx) != live_configfs_group {
+        reasons.push("configfs_group");
+    }
     if new_cfg.virtual_driver.max_outputs > live_output_count {
         reasons.push("max_outputs");
     }
@@ -1078,8 +1197,17 @@ fn match_reload_display_key(
 
 fn handle_reload_config(
     shared: &Arc<Mutex<DaemonState>>,
+    topology_lock: &Arc<Mutex<()>>,
     running: &Arc<AtomicBool>,
 ) -> IpcResponse {
+    // Serialize topology changes with `vmon-hotplug` and any concurrent reload requests while
+    // keeping `DaemonState` unlocked across slow DRM/EGL teardown & respawn.
+    let Ok(_topo_guard) = topology_lock.lock() else {
+        return IpcResponse::Error {
+            message: "topology lock poisoned".to_string(),
+        };
+    };
+
     let config_path = {
         let Ok(state) = shared.lock() else {
             return IpcResponse::Error {
@@ -1099,7 +1227,8 @@ fn handle_reload_config(
     };
 
     struct PendingRestart {
-        key: String,
+        old_key: String,
+        new_key: String,
         runtime: DisplayRuntime,
         gpu: Arc<GpuDevice>,
         cfg_idx: usize,
@@ -1111,6 +1240,7 @@ fn handle_reload_config(
     let mut restart_notes = Vec::new();
     let mut updated = 0usize;
     let mut pending_restarts: Vec<PendingRestart> = Vec::new();
+    let mut to_remove: Vec<DisplayRuntime> = Vec::new();
 
     {
         let Ok(mut state) = shared.lock() else {
@@ -1139,7 +1269,7 @@ fn handle_reload_config(
         let mut claimed = HashSet::new();
 
         for (idx, new_disp) in new_cfg.displays.iter().enumerate() {
-            let Some(key) = match_reload_display_key(
+            let Some(old_key) = match_reload_display_key(
                 &display_order_snapshot,
                 &snapshot_meta,
                 new_disp,
@@ -1148,24 +1278,48 @@ fn handle_reload_config(
             ) else {
                 continue;
             };
-            claimed.insert(key.clone());
+            claimed.insert(old_key.clone());
+            let desired_id = new_disp.effective_id(idx);
 
-            let needs = state.displays.get(&key).map(|disp| {
+            let needs = state.displays.get(&old_key).map(|disp| {
                 let live_outputs = disp.hermes.lock().unwrap().caps.output_count;
-                display_needs_hot_restart(&disp.config, live_outputs, disp.passthrough, new_disp)
+                display_needs_hot_restart(
+                    &disp.config,
+                    &disp.live_configfs_group,
+                    live_outputs,
+                    disp.passthrough,
+                    new_disp,
+                    idx,
+                )
             });
 
             if let Some(reasons) = needs {
                 if reasons.is_empty() {
-                    if let Some(disp) = state.displays.get_mut(&key) {
+                    if let Some(mut disp) = state.displays.remove(&old_key) {
+                        let final_key = if desired_id != old_key
+                            && !state.displays.contains_key(&desired_id)
+                        {
+                            for k in &mut state.display_order {
+                                if k == &old_key {
+                                    *k = desired_id.clone();
+                                }
+                            }
+                            disp.id = desired_id.clone();
+                            desired_id
+                        } else {
+                            old_key
+                        };
+                        disp.config.id = new_disp.id.clone();
                         disp.config.default_layout = new_disp.default_layout.clone();
                         disp.config.layout_order = new_disp.layout_order.clone();
                         disp.config.layouts = new_disp.layouts.clone();
                         disp.config.virtual_driver.max_outputs =
                             new_disp.virtual_driver.max_outputs;
+                        disp.auto_passthrough = false;
+                        state.displays.insert(final_key, disp);
                         updated += 1;
                     }
-                } else if let Some(old_rt) = state.displays.remove(&key) {
+                } else if let Some(old_rt) = state.displays.remove(&old_key) {
                     if let Some(gpu) = state.gpus.get(&old_rt.phys_info.card_path).cloned() {
                         let mut pinned = new_disp.clone();
                         pinned.card = old_rt.phys_info.card_path.clone();
@@ -1177,8 +1331,21 @@ fn handle_reload_config(
                         } else {
                             pinned.default_layout.clone()
                         };
+                        let new_key = if desired_id != old_key
+                            && !state.displays.contains_key(&desired_id)
+                        {
+                            for k in &mut state.display_order {
+                                if k == &old_key {
+                                    *k = desired_id.clone();
+                                }
+                            }
+                            desired_id
+                        } else {
+                            old_key.clone()
+                        };
                         pending_restarts.push(PendingRestart {
-                            key,
+                            old_key,
+                            new_key,
                             runtime: old_rt,
                             gpu,
                             cfg_idx: idx,
@@ -1188,13 +1355,47 @@ fn handle_reload_config(
                         });
                     } else {
                         // Unexpected: GPU missing from map; restore runtime and warn.
-                        restart_notes.push(format!("{key}:{}", reasons.join("+")));
-                        state.displays.insert(key, old_rt);
+                        restart_notes.push(format!("{old_key}:{}", reasons.join("+")));
+                        state.displays.insert(old_key, old_rt);
                     }
                 }
             }
         }
+
+        // Reconcile active displays that are no longer claimed by `new_cfg.displays`:
+        // - If `auto_passthrough_siblings` is disabled, tear down all unclaimed displays.
+        // - If an unclaimed display was previously explicitly configured (not an auto-passthrough
+        //   sibling), stop it so `reconcile_hotplug_locked` re-exposes it cleanly as 1:1 passthrough.
+        let unclaimed_keys: Vec<String> = state
+            .display_order
+            .iter()
+            .filter(|k| !claimed.contains(*k))
+            .cloned()
+            .collect();
+        for key in unclaimed_keys {
+            let should_stop = state
+                .displays
+                .get(&key)
+                .map(|d| !new_cfg.auto_passthrough_siblings || !d.auto_passthrough)
+                .unwrap_or(false);
+            if should_stop {
+                if let Some(disp) = state.displays.remove(&key) {
+                    state.display_order.retain(|k| k != &key);
+                    to_remove.push(disp);
+                }
+            }
+        }
+
         state.config = new_cfg;
+    }
+
+    let removed = to_remove.len();
+    for disp in to_remove {
+        info!(
+            display = %disp.id,
+            "stopping removed/unconfigured display during reload"
+        );
+        disp.stop();
     }
 
     // Hot-restart affected displays outside the daemon mutex so untouched displays and IPC stay responsive.
@@ -1202,50 +1403,52 @@ fn handle_reload_config(
     let mut restart_errors = Vec::new();
     for item in pending_restarts {
         info!(
-            display = %item.key,
+            display = %item.new_key,
+            old_display = %item.old_key,
             reasons = %item.reasons.join(","),
             "hot-restarting display runtime for updated configuration"
         );
         item.runtime.stop();
         let is_pt = item.new_disp.passthrough;
         match spawn_display_runtime(
-            item.key.clone(),
+            item.new_key.clone(),
             item.new_disp,
             item.cfg_idx,
             item.gpu,
             &item.initial_layout,
             is_pt,
+            false,
             Arc::clone(running),
         ) {
             Ok(new_rt) => {
                 if let Ok(mut state) = shared.lock() {
-                    if !state.display_order.contains(&item.key) {
-                        state.display_order.push(item.key.clone());
+                    if !state.display_order.contains(&item.new_key) {
+                        state.display_order.push(item.new_key.clone());
                     }
-                    state.displays.insert(item.key, new_rt);
+                    state.displays.insert(item.new_key, new_rt);
                 }
                 restarted += 1;
             }
             Err(err) => {
                 warn!(
-                    display = %item.key,
+                    display = %item.new_key,
                     "hot-restart failed during reload (hotplug will retry): {err:#}"
                 );
                 if let Ok(mut state) = shared.lock() {
-                    state.display_order.retain(|k| k != &item.key);
+                    state.display_order.retain(|k| k != &item.new_key);
                 }
-                restart_errors.push(format!("{}: {err:#}", item.key));
+                restart_errors.push(format!("{}: {err:#}", item.new_key));
             }
         }
     }
 
-    // Trigger hotplug reconciliation for any newly configured GPUs/connectors.
-    reconcile_hotplug(shared, running);
+    // Trigger hotplug reconciliation for any newly configured GPUs/connectors or downgraded siblings.
+    reconcile_hotplug_locked(shared, running);
 
     if !restart_errors.is_empty() {
         return IpcResponse::Error {
             message: format!(
-                "reloaded {}, updated {updated}, restarted {restarted}, but failed hot-restarting: {}",
+                "reloaded {}, updated {updated}, restarted {restarted}, removed {removed}, but failed hot-restarting: {}",
                 config_path.display(),
                 restart_errors.join("; ")
             ),
@@ -1253,8 +1456,13 @@ fn handle_reload_config(
     }
 
     let mut summary = format!(
-        "reloaded {} ({updated} updated, {restarted} hot-restarted)",
-        config_path.display()
+        "reloaded {} ({updated} updated, {restarted} hot-restarted{})",
+        config_path.display(),
+        if removed > 0 {
+            format!(", {removed} removed")
+        } else {
+            String::new()
+        }
     );
     if !restart_notes.is_empty() {
         let note = restart_notes.join(", ");
@@ -1267,10 +1475,11 @@ fn handle_reload_config(
 fn handle_ipc_request(
     req: IpcRequest,
     shared: &Arc<Mutex<DaemonState>>,
+    topology_lock: &Arc<Mutex<()>>,
     running: &Arc<AtomicBool>,
 ) -> IpcResponse {
     if matches!(req, IpcRequest::ReloadConfig) {
-        return handle_reload_config(shared, running);
+        return handle_reload_config(shared, topology_lock, running);
     }
     let Ok(mut state) = shared.lock() else {
         return IpcResponse::Error {
@@ -1585,8 +1794,9 @@ mod tests {
     #[test]
     fn status_succeeds_with_empty_displays_when_temporarily_disconnected() {
         let shared = empty_state();
+        let topo = Arc::new(Mutex::new(()));
         let running = Arc::new(AtomicBool::new(true));
-        let resp = handle_ipc_request(IpcRequest::Status, &shared, &running);
+        let resp = handle_ipc_request(IpcRequest::Status, &shared, &topo, &running);
         match resp {
             IpcResponse::Status { displays, .. } => assert!(displays.is_empty()),
             other => panic!("expected Status with empty displays, got {other:?}"),
@@ -1596,28 +1806,43 @@ mod tests {
     #[test]
     fn shutdown_flips_running_flag() {
         let shared = empty_state();
+        let topo = Arc::new(Mutex::new(()));
         let running = Arc::new(AtomicBool::new(true));
-        let resp = handle_ipc_request(IpcRequest::Shutdown, &shared, &running);
+        let resp = handle_ipc_request(IpcRequest::Shutdown, &shared, &topo, &running);
         assert!(matches!(resp, IpcResponse::Ok { .. }));
         assert!(!running.load(Ordering::SeqCst));
     }
 
     #[test]
-    fn display_needs_hot_restart_detects_hardware_and_passthrough_changes() {
+    fn display_needs_hot_restart_detects_hardware_configfs_and_passthrough_changes() {
         let old_cfg = DisplayConfig::passthrough_for("/dev/dri/card1", "DP-1");
+        let live_group = old_cfg.effective_configfs_group(0);
         let mut new_cfg = old_cfg.clone();
         // Layout-only change needs no hot-restart.
         new_cfg.default_layout = "fullscreen".to_string();
-        assert!(display_needs_hot_restart(&old_cfg, 1, true, &new_cfg).is_empty());
+        assert!(display_needs_hot_restart(&old_cfg, &live_group, 1, true, &new_cfg, 0).is_empty());
 
-        // Toggling passthrough -> split and raising max_outputs from 1 -> 4 triggers hot-restart.
+        // Toggling passthrough -> split, raising max_outputs, changing HDR & configfs_group.
         new_cfg.passthrough = false;
         new_cfg.virtual_driver.max_outputs = 4;
         new_cfg.virtual_driver.hdr_enable = false;
-        let reasons = display_needs_hot_restart(&old_cfg, 1, true, &new_cfg);
+        new_cfg.virtual_driver.configfs_group = "vmon-custom-group".to_string();
+        let reasons = display_needs_hot_restart(&old_cfg, &live_group, 1, true, &new_cfg, 0);
+        assert!(reasons.contains(&"configfs_group"));
         assert!(reasons.contains(&"max_outputs"));
         assert!(reasons.contains(&"hdr_enable"));
         assert!(reasons.contains(&"passthrough"));
+    }
+
+    #[test]
+    fn parses_supplementary_groups_and_drm_hotplug_uevents() {
+        let sample = "Name:\tvmonctl\nUid:\t1000\t1000\nGroups:\t10 100 985 1000 \n";
+        assert_eq!(parse_proc_status_groups(sample), vec![10, 100, 985, 1000]);
+
+        assert!(is_drm_hotplug_uevent("ACTION=change\0SUBSYSTEM=drm\0HOTPLUG=1\0"));
+        assert!(is_drm_hotplug_uevent("ACTION=add\0SUBSYSTEM=drm\0DEVNAME=dri/card2\0"));
+        assert!(is_drm_hotplug_uevent("ACTION=remove\0SUBSYSTEM=drm\0DEVNAME=dri/card2\0"));
+        assert!(!is_drm_hotplug_uevent("ACTION=change\0SUBSYSTEM=power_supply\0"));
     }
 
     #[test]
