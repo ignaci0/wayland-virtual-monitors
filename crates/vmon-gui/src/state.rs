@@ -21,6 +21,40 @@ pub struct DisplayItem {
     pub cpu_fallback_active: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplaySettings {
+    pub default_layout: String,
+    pub layout_names: Vec<String>,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: u32,
+    pub max_outputs: u32,
+    pub hdr_enable: bool,
+    pub auto_physical_mm: bool,
+    pub monitor_name: String,
+    pub output_prefix: String,
+    pub auto_passthrough_siblings: bool,
+}
+
+pub fn find_config_display_index(cfg: &VmonConfig, item: &DisplayItem) -> Option<usize> {
+    cfg.find_display_index(&item.id)
+        .ok()
+        .or_else(|| {
+            let cbase = card_basename(&item.card);
+            cfg.displays.iter().position(|d| {
+                let same_card = d.card == item.card
+                    || (cbase.is_some() && card_basename(&d.card) == cbase);
+                same_card && d.connector == item.connector
+            })
+        })
+        .or_else(|| {
+            (cfg.displays.len() == 1
+                && cfg.displays[0].card == "auto"
+                && cfg.displays[0].connector == "auto")
+                .then_some(0)
+        })
+}
+
 pub struct SidebarGroup {
     pub display: DisplayItem,
     pub layouts: Vec<(String, usize, bool, Option<&'static str>)>,
@@ -197,15 +231,7 @@ impl AppState {
             } else {
                 let (pw, ph) = (item.width.max(1), item.height.max(1));
                 if let Some(ref cfg) = self.cached_config {
-                    let cfg_idx = cfg.find_display_index(&item.id).ok().or_else(|| {
-                        let cbase = card_basename(&item.card);
-                        cfg.displays.iter().position(|d| {
-                            let same_card = d.card == item.card
-                                || (cbase.is_some() && card_basename(&d.card) == cbase);
-                            same_card && d.connector == item.connector
-                        })
-                    });
-                    if let Some(idx) = cfg_idx {
+                    if let Some(idx) = find_config_display_index(cfg, item) {
                         let disp = &cfg.displays[idx];
                         active_name = disp.default_layout.clone();
                         order = disp.ordered_layout_names();
@@ -225,7 +251,7 @@ impl AppState {
                     }
                     for (k, v) in d_map {
                         daemon_map.insert(k.clone(), v.clone());
-                        merged_map.insert(k.clone(), v.clone());
+                        merged_map.entry(k.clone()).or_insert_with(|| v.clone());
                     }
                 }
             }
@@ -269,6 +295,121 @@ impl AppState {
         groups
     }
 
+    /// Pin a single `("auto", "auto")` placeholder in `cfg` to the active physical display so
+    /// subsequent per-display writes append/update cleanly instead of duplicating or clobbering.
+    pub fn materialize_auto_in_config(&self, cfg: &mut VmonConfig) {
+        if let Some(primary) = self
+            .selected_display_item()
+            .or_else(|| self.available_displays.first())
+            .filter(|d| d.card != "auto" && d.connector != "auto")
+        {
+            cfg.materialize_auto_display(&primary.card, &primary.connector);
+        }
+    }
+
+    pub fn current_display_settings(&self) -> Option<DisplaySettings> {
+        let cfg = self.cached_config.as_ref()?;
+        let disp_idx = self
+            .selected_display_item()
+            .and_then(|item| find_config_display_index(cfg, item))
+            .or_else(|| (!cfg.displays.is_empty()).then_some(0))?;
+        let disp = &cfg.displays[disp_idx];
+        let mut layout_names = disp.ordered_layout_names();
+        if !disp.default_layout.is_empty() && !layout_names.contains(&disp.default_layout) {
+            layout_names.insert(0, disp.default_layout.clone());
+        }
+        Some(DisplaySettings {
+            default_layout: disp.default_layout.clone(),
+            layout_names,
+            width: disp.width,
+            height: disp.height,
+            refresh_hz: disp.refresh_hz,
+            max_outputs: disp.virtual_driver.max_outputs,
+            hdr_enable: disp.virtual_driver.hdr_enable,
+            auto_physical_mm: disp.virtual_driver.auto_physical_mm,
+            monitor_name: disp.virtual_driver.monitor_name.clone(),
+            output_prefix: disp.virtual_driver.output_prefix.clone(),
+            auto_passthrough_siblings: cfg.auto_passthrough_siblings,
+        })
+    }
+
+    pub fn save_display_settings_in(
+        &mut self,
+        write_path: PathBuf,
+        settings: DisplaySettings,
+    ) -> Result<String, String> {
+        let mut cfg = VmonConfig::from_file(&write_path)
+            .or_else(|_| VmonConfig::from_file(&self.config_path))
+            .map_err(|e| format!("failed to read config: {e}"))?;
+
+        self.materialize_auto_in_config(&mut cfg);
+        cfg.auto_passthrough_siblings = settings.auto_passthrough_siblings;
+
+        let target_item = self.selected_display_item().cloned();
+        let disp = if let Some(ref item) = target_item {
+            cfg.find_or_insert_display_mut(&item.card, &item.connector, Some(&item.id))
+        } else {
+            cfg.displays
+                .first_mut()
+                .ok_or_else(|| "configuration has no displays".to_string())?
+        };
+
+        if !settings.default_layout.trim().is_empty() {
+            disp.default_layout = settings.default_layout.trim().to_string();
+        }
+        disp.width = settings.width;
+        disp.height = settings.height;
+        disp.refresh_hz = settings.refresh_hz;
+        disp.virtual_driver.max_outputs = settings.max_outputs;
+        disp.virtual_driver.hdr_enable = settings.hdr_enable;
+        disp.virtual_driver.auto_physical_mm = settings.auto_physical_mm;
+        disp.virtual_driver.monitor_name = settings.monitor_name.trim().to_string();
+        disp.virtual_driver.output_prefix = settings.output_prefix.trim().to_string();
+
+        cfg.save_to_file(&write_path)
+            .map_err(|e| format!("failed to save settings: {e}"))?;
+
+        let is_sys_write = write_path == Path::new(systemd::SYSTEM_CONFIG_PATH);
+        self.config_path = write_path.clone();
+        self.max_outputs = settings.max_outputs.clamp(1, MAX_VIRTUAL_OUTPUTS) as usize;
+        self.cached_config = Some(cfg);
+        self.system_config_synced = if systemd::is_root() || is_sys_write {
+            true
+        } else {
+            VmonConfig::user_and_system_layouts_match(
+                &write_path,
+                Path::new(systemd::SYSTEM_CONFIG_PATH),
+            )
+        };
+
+        if is_sys_write && self.daemon_status.is_some() {
+            if let Err(err) = self.client.reload_config() {
+                return Err(format!("saved settings, but reload failed: {err}"));
+            }
+        }
+
+        if !self.system_config_synced {
+            Ok(
+                "Saved display & driver settings — click Sync to System to apply (driver options take effect on reload/restart)."
+                    .to_string(),
+            )
+        } else {
+            Ok(format!(
+                "Saved display & driver settings to {}.",
+                write_path.display()
+            ))
+        }
+    }
+
+    pub fn save_display_settings(&mut self, settings: DisplaySettings) -> Result<String, String> {
+        let write_path = if !systemd::is_root() {
+            VmonConfig::user_config_path().unwrap_or_else(|| self.config_path.clone())
+        } else {
+            self.config_path.clone()
+        };
+        self.save_display_settings_in(write_path, settings)
+    }
+
     pub fn set_connector_mode_in(
         &mut self,
         write_path: PathBuf,
@@ -283,13 +424,7 @@ impl AppState {
         // If the config currently has only a single ("auto", "auto") placeholder and we have a
         // live primary display, pin that display first so opting in a second GPU/connector
         // appends it instead of overwriting the existing primary display.
-        if let Some(primary) = self
-            .selected_display_item()
-            .or_else(|| self.available_displays.first())
-            .filter(|d| d.card != "auto" && d.connector != "auto")
-        {
-            cfg.materialize_auto_display(&primary.card, &primary.connector);
-        }
+        self.materialize_auto_in_config(&mut cfg);
 
         let disp = cfg.find_or_insert_display_mut(card_path, connector, None);
         // Pin explicit card/connector if this replaced an "auto" placeholder.
@@ -507,24 +642,12 @@ impl AppState {
                     }
                 }
                 let cfg_disp_idx = self
-                    .selected_display_id
-                    .as_deref()
-                    .and_then(|sel| cfg.find_display_index(sel).ok())
+                    .selected_display_item()
+                    .and_then(|item| find_config_display_index(&cfg, item))
                     .or_else(|| {
-                        self.selected_display_item().and_then(|item| {
-                            let cbase = card_basename(&item.card);
-                            cfg.displays.iter().position(|d| {
-                                let same_card = d.card == item.card
-                                    || (cbase.is_some() && card_basename(&d.card) == cbase);
-                                same_card && d.connector == item.connector
-                            })
-                        })
-                    })
-                    .or_else(|| {
-                        (cfg.displays.len() == 1
-                            && cfg.displays[0].card == "auto"
-                            && cfg.displays[0].connector == "auto")
-                            .then_some(0)
+                        self.selected_display_id
+                            .as_deref()
+                            .and_then(|sel| cfg.find_display_index(sel).ok())
                     });
 
                 if let Some(d_idx) = cfg_disp_idx {
@@ -546,12 +669,25 @@ impl AppState {
                         .collect();
                     self.saved_profiles = self.preset_profiles.clone();
                     self.layout_order = disp.ordered_layout_names();
-                    if self.draft_monitors.is_empty() {
-                        if let Some(prof) = self.preset_profiles.get(&disp.default_layout) {
-                            self.active_layout = disp.default_layout.clone();
-                            self.editing_layout = disp.default_layout.clone();
+                    if !self.dirty {
+                        if let Some(prof) = self.saved_profiles.get(&self.editing_layout) {
                             self.draft_monitors = prof.monitors.clone();
-                            self.selected_idx = Some(0);
+                            self.selected_idx = if self.draft_monitors.is_empty() {
+                                None
+                            } else {
+                                Some(
+                                    self.selected_idx
+                                        .unwrap_or(0)
+                                        .min(self.draft_monitors.len() - 1),
+                                )
+                            };
+                        } else if self.draft_monitors.is_empty() {
+                            if let Some(prof) = self.preset_profiles.get(&disp.default_layout) {
+                                self.active_layout = disp.default_layout.clone();
+                                self.editing_layout = disp.default_layout.clone();
+                                self.draft_monitors = prof.monitors.clone();
+                                self.selected_idx = Some(0);
+                            }
                         }
                     }
                 }
@@ -596,7 +732,9 @@ impl AppState {
                             }
                             for (k, v) in &dmap {
                                 self.daemon_layouts.insert(k.clone(), v.clone());
-                                self.preset_profiles.insert(k.clone(), v.clone());
+                                self.preset_profiles
+                                    .entry(k.clone())
+                                    .or_insert_with(|| v.clone());
                             }
                         }
                         self.all_daemon_layouts.insert(disp_id, (active, dmap, dorder));
@@ -660,15 +798,11 @@ impl AppState {
         Ok(true)
     }
 
-    pub fn persist_layout_order(&mut self) -> Result<(), String> {
-        let write_path = if !systemd::is_root() {
-            VmonConfig::user_config_path().unwrap_or_else(|| self.config_path.clone())
-        } else {
-            self.config_path.clone()
-        };
+    pub fn persist_layout_order_in(&mut self, write_path: PathBuf) -> Result<(), String> {
         let mut cfg = VmonConfig::from_file(&write_path)
             .or_else(|_| VmonConfig::from_file(&self.config_path))
             .map_err(|e| format!("failed to read config: {e}"))?;
+        self.materialize_auto_in_config(&mut cfg);
         if let Some(item) = self.selected_display_item().cloned() {
             let disp = cfg.find_or_insert_display_mut(&item.card, &item.connector, Some(&item.id));
             disp.layout_order = self.layout_order.clone();
@@ -678,6 +812,7 @@ impl AppState {
         cfg.save_to_file(&write_path)
             .map_err(|e| format!("failed to save layout order: {e}"))?;
         self.config_path = write_path.clone();
+        self.cached_config = Some(cfg);
         self.system_config_synced = if systemd::is_root() {
             true
         } else {
@@ -692,6 +827,15 @@ impl AppState {
                 .map_err(|e| format!("saved layout order, but reload failed: {e}"))?;
         }
         Ok(())
+    }
+
+    pub fn persist_layout_order(&mut self) -> Result<(), String> {
+        let write_path = if !systemd::is_root() {
+            VmonConfig::user_config_path().unwrap_or_else(|| self.config_path.clone())
+        } else {
+            self.config_path.clone()
+        };
+        self.persist_layout_order_in(write_path)
     }
 
     pub fn next_new_layout_name(&self) -> String {
@@ -900,5 +1044,224 @@ mod tests {
         st.preset_profiles.insert("layout-1".into(), empty.clone());
         st.preset_profiles.insert("layout-2".into(), empty);
         assert_eq!(st.next_new_layout_name(), "layout-3");
+    }
+
+    #[test]
+    fn sidebar_groups_prefer_user_saved_layout_over_stale_daemon_layout() {
+        let cfg_path = make_temp_cfg("user-wins", include_str!("../../../config/default.toml"));
+        let mut cfg = VmonConfig::from_file(&cfg_path).unwrap();
+        cfg.displays[0].card = "/dev/dri/card1".into();
+        cfg.displays[0].connector = "HDMI-A-2".into();
+        cfg.displays[0].id = Some("card1:HDMI-A-2".into());
+        // User edited "dual" to have 3 monitors in user config, while daemon still has 2.
+        cfg.displays[0].layouts.insert(
+            "dual".into(),
+            LayoutProfile {
+                description: "user-edited 3-up".into(),
+                monitors: vec![
+                    VirtualMonitorRect {
+                        name: "a".into(),
+                        x: 0,
+                        y: 0,
+                        width: 1000,
+                        height: 1440,
+                        refresh_hz: 0,
+                    },
+                    VirtualMonitorRect {
+                        name: "b".into(),
+                        x: 1000,
+                        y: 0,
+                        width: 1000,
+                        height: 1440,
+                        refresh_hz: 0,
+                    },
+                    VirtualMonitorRect {
+                        name: "c".into(),
+                        x: 2000,
+                        y: 0,
+                        width: 1440,
+                        height: 1440,
+                        refresh_hz: 0,
+                    },
+                ],
+            },
+        );
+
+        let mut st = AppState::empty_with_config(cfg_path.clone());
+        st.cached_config = Some(cfg);
+        st.available_displays.push(DisplayItem {
+            id: "card1:HDMI-A-2".into(),
+            card: "/dev/dri/card1".into(),
+            connector: "HDMI-A-2".into(),
+            width: 3440,
+            height: 1440,
+            refresh_hz: 100,
+            passthrough: false,
+            cpu_fallback_active: false,
+        });
+        // Keep a different display selected so build_sidebar_groups takes the non-selected merge path
+        st.selected_display_id = Some("other".into());
+        let mut stale_daemon_map = BTreeMap::new();
+        stale_daemon_map.insert(
+            "dual".into(),
+            LayoutProfile {
+                description: "stale daemon 2-up".into(),
+                monitors: vec![
+                    VirtualMonitorRect {
+                        name: "left".into(),
+                        x: 0,
+                        y: 0,
+                        width: 1720,
+                        height: 1440,
+                        refresh_hz: 0,
+                    },
+                    VirtualMonitorRect {
+                        name: "right".into(),
+                        x: 1720,
+                        y: 0,
+                        width: 1720,
+                        height: 1440,
+                        refresh_hz: 0,
+                    },
+                ],
+            },
+        );
+        stale_daemon_map.insert(
+            "sys-only".into(),
+            LayoutProfile {
+                description: "only on daemon".into(),
+                monitors: vec![VirtualMonitorRect {
+                    name: "main".into(),
+                    x: 0,
+                    y: 0,
+                    width: 3440,
+                    height: 1440,
+                    refresh_hz: 0,
+                }],
+            },
+        );
+        st.all_daemon_layouts.insert(
+            "card1:HDMI-A-2".into(),
+            (
+                "dual".into(),
+                stale_daemon_map,
+                vec!["dual".into(), "sys-only".into()],
+            ),
+        );
+
+        let groups = st.build_sidebar_groups();
+        assert_eq!(groups.len(), 1);
+        let dual_entry = groups[0]
+            .layouts
+            .iter()
+            .find(|(name, _, _, _)| name == "dual")
+            .expect("dual layout should be present");
+        assert_eq!(
+            dual_entry.1, 3,
+            "user config 3-monitor count must take precedence over stale daemon 2-monitor count"
+        );
+        assert!(
+            groups[0]
+                .layouts
+                .iter()
+                .any(|(name, _, _, _)| name == "sys-only"),
+            "daemon-only layout must still be surfaced"
+        );
+        let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    fn persist_layout_order_materializes_auto_display() {
+        let cfg_path = make_temp_cfg("order-auto", include_str!("../../../config/default.toml"));
+        let mut st = AppState::empty_with_config(cfg_path.clone());
+        st.available_displays.push(DisplayItem {
+            id: "card1:DP-1".into(),
+            card: "/dev/dri/card1".into(),
+            connector: "DP-1".into(),
+            width: 3440,
+            height: 1440,
+            refresh_hz: 100,
+            passthrough: false,
+            cpu_fallback_active: false,
+        });
+        st.selected_display_id = Some("card1:DP-1".into());
+        st.layout_order = vec!["fullscreen".into(), "dual".into()];
+
+        st.persist_layout_order_in(cfg_path.clone())
+            .expect("persist layout order should succeed");
+
+        let saved = VmonConfig::from_file(&cfg_path).unwrap();
+        assert_eq!(saved.displays.len(), 1);
+        assert_eq!(saved.displays[0].card, "/dev/dri/card1");
+        assert_eq!(saved.displays[0].connector, "DP-1");
+        assert_eq!(saved.displays[0].layout_order, vec!["fullscreen", "dual"]);
+        let _ = std::fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    fn save_display_settings_persists_valid_and_rejects_invalid() {
+        let cfg_path = make_temp_cfg("disp-settings", include_str!("../../../config/default.toml"));
+        let mut st = AppState::empty_with_config(cfg_path.clone());
+        st.cached_config = Some(VmonConfig::from_file(&cfg_path).unwrap());
+        st.available_displays.push(DisplayItem {
+            id: "card1:HDMI-A-2".into(),
+            card: "/dev/dri/card1".into(),
+            connector: "HDMI-A-2".into(),
+            width: 3440,
+            height: 1440,
+            refresh_hz: 100,
+            passthrough: false,
+            cpu_fallback_active: false,
+        });
+        st.selected_display_id = Some("card1:HDMI-A-2".into());
+
+        let mut settings = st
+            .current_display_settings()
+            .expect("current settings should load");
+        settings.default_layout = "fullscreen".into();
+        settings.width = 3440;
+        settings.height = 1440;
+        settings.refresh_hz = 120;
+        settings.max_outputs = 6;
+        settings.hdr_enable = true;
+        settings.auto_physical_mm = false;
+        settings.monitor_name = "MyDesk".into();
+        settings.output_prefix = "VMON".into();
+        settings.auto_passthrough_siblings = false;
+
+        st.save_display_settings_in(cfg_path.clone(), settings.clone())
+            .expect("valid settings should save");
+
+        let saved = VmonConfig::from_file(&cfg_path).unwrap();
+        assert!(!saved.auto_passthrough_siblings);
+        assert_eq!(saved.displays.len(), 1);
+        let d = &saved.displays[0];
+        assert_eq!(d.default_layout, "fullscreen");
+        assert_eq!(d.width, 3440);
+        assert_eq!(d.height, 1440);
+        assert_eq!(d.refresh_hz, 120);
+        assert_eq!(d.virtual_driver.max_outputs, 6);
+        assert!(d.virtual_driver.hdr_enable);
+        assert!(!d.virtual_driver.auto_physical_mm);
+        assert_eq!(d.virtual_driver.monitor_name, "MyDesk");
+        assert_eq!(d.virtual_driver.output_prefix, "VMON");
+
+        let mut bad = settings.clone();
+        bad.monitor_name = "TooLongMonitorName123".into();
+        assert!(st.save_display_settings_in(cfg_path.clone(), bad).is_err());
+
+        let mut bad_prefix = settings.clone();
+        bad_prefix.output_prefix = "bad/prefix".into();
+        assert!(st
+            .save_display_settings_in(cfg_path.clone(), bad_prefix)
+            .is_err());
+
+        let mut bad_max = settings;
+        bad_max.max_outputs = 9;
+        assert!(st
+            .save_display_settings_in(cfg_path.clone(), bad_max)
+            .is_err());
+
+        let _ = std::fs::remove_file(&cfg_path);
     }
 }
