@@ -320,7 +320,6 @@ impl PhysicalOutputReservation {
         mut self,
         cpu_fallback_active: Arc<AtomicBool>,
     ) -> Result<PhysicalOutput> {
-        self.released = true;
         let gbm_file = self
             .gpu
             .card
@@ -375,6 +374,9 @@ impl PhysicalOutputReservation {
         };
 
         let flip_waiter = self.gpu.register_crtc_waiter(self.crtc_handle);
+        // Only mark the CRTC reservation transferred once all fallible init succeeded;
+        // otherwise Drop releases the reserved CRTC back to `gpu.used_crtcs`.
+        self.released = true;
 
         Ok(PhysicalOutput {
             info: self.info.clone(),
@@ -525,12 +527,22 @@ impl PhysicalOutput {
         }
 
         let before_seq = self.flip_waiter.current_seq();
-        self.gpu
-            .card
-            .page_flip(self.crtc_handle, fb, PageFlipFlags::EVENT, None)
-            .context("drmModePageFlip")?;
+        if let Err(err) =
+            self.gpu
+                .card
+                .page_flip(self.crtc_handle, fb, PageFlipFlags::EVENT, None)
+        {
+            // Recover automatically on next frame after suspend/resume (S3/s0ix) or DPMS wake
+            // by re-initializing the CRTC via `set_crtc`.
+            self.initialized_crtc = false;
+            return Err(err).context("drmModePageFlip (will re-initialize CRTC on next frame)");
+        }
 
         if !self.flip_waiter.wait_since(before_seq, Duration::from_secs(1)) {
+            // Keep `next_bo` pinned in `current_bo` because the kernel may still scan it out
+            // if the flip completes late, and force a clean `set_crtc` on the next frame.
+            self.current_bo = Some(next_bo);
+            self.initialized_crtc = false;
             bail!(
                 "timed out waiting for DRM page flip completion on {} ({})",
                 self.info.card_path,
@@ -851,6 +863,33 @@ fn pick_crtc_for_connector(
         .or_else(|| res.crtcs().iter().copied().find(|c| !reserved_crtcs.contains(c)))
 }
 
+fn pick_refresh_index(refreshes: &[u32], req_hz: u32) -> usize {
+    if req_hz > 0 {
+        if let Some(exact) = refreshes.iter().position(|&hz| hz == req_hz) {
+            return exact;
+        }
+        // Prefer the highest advertised refresh rate <= requested (e.g. 60 requested -> 59Hz for 59.94Hz).
+        if let Some((idx, _)) = refreshes
+            .iter()
+            .enumerate()
+            .filter(|&(_, &hz)| hz <= req_hz)
+            .max_by_key(|&(_, &hz)| hz)
+        {
+            return idx;
+        }
+        // Otherwise pick the closest rate above requested.
+        if let Some((idx, _)) = refreshes.iter().enumerate().min_by_key(|&(_, &hz)| hz) {
+            return idx;
+        }
+    }
+    refreshes
+        .iter()
+        .enumerate()
+        .max_by_key(|&(_, &hz)| hz)
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
 fn choose_mode(modes: &[Mode], req_w: u32, req_h: u32, req_hz: u32) -> Result<Mode> {
     if modes.is_empty() {
         bail!("physical connector reported zero display modes");
@@ -875,17 +914,9 @@ fn choose_mode(modes: &[Mode], req_w: u32, req_h: u32, req_hz: u32) -> Result<Mo
         bail!("requested resolution {target_w}x{target_h} not advertised by physical connector");
     }
 
-    if req_hz > 0 {
-        if let Some(exact) = matching.iter().find(|m| m.vrefresh() == req_hz) {
-            return Ok(**exact);
-        }
-    }
-
-    let best = matching
-        .into_iter()
-        .max_by_key(|m| m.vrefresh())
-        .expect("matching is non-empty");
-    Ok(*best)
+    let refreshes: Vec<u32> = matching.iter().map(|m| m.vrefresh()).collect();
+    let best_idx = pick_refresh_index(&refreshes, req_hz);
+    Ok(*matching[best_idx])
 }
 
 fn try_create_surface_and_gles(
@@ -965,4 +996,20 @@ fn reset_sdr_color_pipeline(
     }
 
     (colorspace_prop, hdr_metadata_prop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pick_refresh_index;
+
+    #[test]
+    fn pick_refresh_prefers_exact_then_closest_not_exceeding_requested() {
+        let rates = [144, 120, 59, 50];
+        assert_eq!(rates[pick_refresh_index(&rates, 0)], 144);
+        assert_eq!(rates[pick_refresh_index(&rates, 120)], 120);
+        // 60Hz requested when connector advertises 59.94Hz (integer 59) picks 59, not 144.
+        assert_eq!(rates[pick_refresh_index(&rates, 60)], 59);
+        // Below all available rates picks the lowest rate above requested.
+        assert_eq!(rates[pick_refresh_index(&rates, 30)], 50);
+    }
 }

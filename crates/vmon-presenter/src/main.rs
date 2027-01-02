@@ -371,8 +371,8 @@ fn find_matching_configured_display(
 }
 
 fn reconcile_hotplug(shared: &Arc<Mutex<DaemonState>>, global_running: &Arc<AtomicBool>) {
-    // Gather open GPUs without holding the lock across DRM probes.
-    let (gpus, config) = {
+    // Gather open GPUs and configured displays without holding the lock across DRM probes.
+    let (mut gpus, config) = {
         let Ok(state) = shared.lock() else {
             return;
         };
@@ -380,6 +380,28 @@ fn reconcile_hotplug(shared: &Arc<Mutex<DaemonState>>, global_running: &Arc<Atom
             state.gpus.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect();
         (gpus, state.config.clone())
     };
+
+    // Also try opening any configured GPU card that was not open at startup (e.g. eGPU/dock or
+    // secondary card that had no connected monitors when the daemon launched).
+    for disp_cfg in &config.displays {
+        let Ok(card_path) = resolve_auto_card_path(disp_cfg) else {
+            continue;
+        };
+        if gpus.iter().any(|(p, _)| p == &card_path) {
+            continue;
+        }
+        match GpuDevice::open(&card_path) {
+            Ok(dev) => {
+                if let Ok(mut state) = shared.lock() {
+                    state.gpus.insert(card_path.clone(), Arc::clone(&dev));
+                }
+                gpus.push((card_path, dev));
+            }
+            Err(err) => {
+                debug!(card = %card_path, "configured GPU still unavailable during hotplug scan: {err:#}");
+            }
+        }
+    }
 
     let mut to_stop: Vec<DisplayRuntime> = Vec::new();
 
@@ -557,7 +579,9 @@ fn open_uevent_netlink_socket() -> Option<i32> {
     }
     let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
     addr.nl_family = libc::AF_NETLINK as u16;
-    addr.nl_pid = unsafe { libc::getpid() as u32 };
+    // Leave nl_pid = 0 so the kernel assigns a unique port ID without colliding with other
+    // netlink sockets opened in this process.
+    addr.nl_pid = 0;
     addr.nl_groups = 1; // kernel uevent multicast group
     let rc = unsafe {
         libc::bind(
@@ -974,24 +998,38 @@ fn handle_ipc_request(
                 .iter()
                 .filter_map(|k| state.displays.get(k).map(DisplayRuntime::status))
                 .collect();
-            let Some(primary) = displays.first().cloned() else {
-                return IpcResponse::Error {
-                    message: "no active physical displays".to_string(),
-                };
-            };
-            IpcResponse::Status {
-                physical_card: primary.physical_card,
-                physical_connector: primary.physical_connector,
-                physical_width: primary.physical_width,
-                physical_height: primary.physical_height,
-                physical_refresh_hz: primary.physical_refresh_hz,
-                active_layout: primary.active_layout,
-                hermes_card: primary.hermes_card,
-                hermes_render_node: primary.hermes_render_node,
-                presents_total: primary.presents_total,
-                max_outputs: primary.max_outputs,
-                outputs: primary.outputs,
-                displays,
+            if let Some(primary) = displays.first().cloned() {
+                IpcResponse::Status {
+                    physical_card: primary.physical_card,
+                    physical_connector: primary.physical_connector,
+                    physical_width: primary.physical_width,
+                    physical_height: primary.physical_height,
+                    physical_refresh_hz: primary.physical_refresh_hz,
+                    active_layout: primary.active_layout,
+                    hermes_card: primary.hermes_card,
+                    hermes_render_node: primary.hermes_render_node,
+                    presents_total: primary.presents_total,
+                    max_outputs: primary.max_outputs,
+                    outputs: primary.outputs,
+                    displays,
+                }
+            } else {
+                // Keep daemon visibly online even while all physical displays are temporarily
+                // disconnected (e.g. monitor sleep, cable swap, or KVM switch).
+                IpcResponse::Status {
+                    physical_card: String::new(),
+                    physical_connector: String::new(),
+                    physical_width: 0,
+                    physical_height: 0,
+                    physical_refresh_hz: 0,
+                    active_layout: String::new(),
+                    hermes_card: String::new(),
+                    hermes_render_node: String::new(),
+                    presents_total: 0,
+                    max_outputs: 0,
+                    outputs: Vec::new(),
+                    displays,
+                }
             }
         }
         IpcRequest::ListLayouts { display } => {
@@ -1111,7 +1149,7 @@ fn handle_ipc_request(
                 .map(str::trim)
                 .filter(|s| is_clean_single_line(s));
             let active_label = requested_label.unwrap_or("custom").to_string();
-            let profile = LayoutProfile {
+            let raw_profile = LayoutProfile {
                 description: if requested_label.is_some() {
                     format!("user profile '{active_label}'")
                 } else {
@@ -1119,6 +1157,7 @@ fn handle_ipc_request(
                 },
                 monitors,
             };
+            let profile = raw_profile.resolved(disp.phys_info.width, disp.phys_info.height);
             let mut hermes = disp.hermes.lock().unwrap();
             let max_outputs = effective_max_outputs(&hermes, &disp.config) as usize;
             if profile.monitors.len() > max_outputs {
@@ -1303,5 +1342,45 @@ fn handle_ipc_request(
                 message: "shutting down".to_string(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_state() -> Arc<Mutex<DaemonState>> {
+        let cfg = VmonConfig {
+            socket_path: vmon_core::config::DEFAULT_SOCKET_PATH.to_string(),
+            auto_passthrough_siblings: true,
+            displays: vec![DisplayConfig::passthrough_for("/dev/dri/card1", "DP-1")],
+        };
+        Arc::new(Mutex::new(DaemonState {
+            config_path: PathBuf::from("/etc/vmon/config.toml"),
+            config: cfg,
+            gpus: HashMap::new(),
+            displays: BTreeMap::new(),
+            display_order: Vec::new(),
+        }))
+    }
+
+    #[test]
+    fn status_succeeds_with_empty_displays_when_temporarily_disconnected() {
+        let shared = empty_state();
+        let running = Arc::new(AtomicBool::new(true));
+        let resp = handle_ipc_request(IpcRequest::Status, &shared, &running);
+        match resp {
+            IpcResponse::Status { displays, .. } => assert!(displays.is_empty()),
+            other => panic!("expected Status with empty displays, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shutdown_flips_running_flag() {
+        let shared = empty_state();
+        let running = Arc::new(AtomicBool::new(true));
+        let resp = handle_ipc_request(IpcRequest::Shutdown, &shared, &running);
+        assert!(matches!(resp, IpcResponse::Ok { .. }));
+        assert!(!running.load(Ordering::SeqCst));
     }
 }

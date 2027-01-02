@@ -725,6 +725,10 @@ fn ensure_hermes_device(
                 fs::read_to_string(group_dir.join("physical_width_mm")).unwrap_or_default();
             let cur_h_mm =
                 fs::read_to_string(group_dir.join("physical_height_mm")).unwrap_or_default();
+            let cur_mon =
+                fs::read_to_string(group_dir.join("monitor_name")).unwrap_or_default();
+            let cur_pfx =
+                fs::read_to_string(group_dir.join("output_prefix")).unwrap_or_default();
             let want_hdr = if cfg.hdr_enable { "1" } else { "0" };
             let want_out = cfg.max_outputs.to_string();
             if enabled.trim() == "1"
@@ -734,6 +738,8 @@ fn ensure_hermes_device(
                 && cur_min_h.trim() == "64"
                 && cur_w_mm.trim() == want_w_mm.to_string()
                 && cur_h_mm.trim() == want_h_mm.to_string()
+                && cur_mon.trim() == cfg.monitor_name
+                && cur_pfx.trim() == cfg.output_prefix
             {
                 let card = fs::read_to_string(group_dir.join("card"))?.trim().to_string();
                 let render = fs::read_to_string(group_dir.join("render_node"))?
@@ -754,6 +760,32 @@ fn ensure_hermes_device(
             fs::create_dir(&group_dir)
                 .with_context(|| format!("create Hermes-KMS configfs group {}", group_dir.display()))?;
             true
+        };
+
+        struct GroupGuard {
+            path: PathBuf,
+            created_by_us: bool,
+            enabled_by_us: bool,
+            armed: bool,
+        }
+        impl Drop for GroupGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if self.enabled_by_us {
+                    let _ = fs::write(self.path.join("enabled"), "0\n");
+                }
+                if self.created_by_us {
+                    let _ = fs::remove_dir(&self.path);
+                }
+            }
+        }
+        let mut guard = GroupGuard {
+            path: group_dir.clone(),
+            created_by_us,
+            enabled_by_us: false,
+            armed: true,
         };
 
         fs::write(group_dir.join("role"), "host\n").context("write configfs role")?;
@@ -780,11 +812,13 @@ fn ensure_hermes_device(
         fs::write(group_dir.join("initial_enabled"), "0\n")
             .context("write configfs initial_enabled")?;
         fs::write(group_dir.join("enabled"), "1\n").context("enable Hermes-KMS configfs card")?;
+        guard.enabled_by_us = true;
 
         let card = fs::read_to_string(group_dir.join("card"))?.trim().to_string();
         let render = fs::read_to_string(group_dir.join("render_node"))?
             .trim()
             .to_string();
+        guard.armed = false;
         return Ok((
             format!("/dev/dri/{card}"),
             format!("/dev/dri/{render}"),
@@ -820,15 +854,9 @@ pub fn is_hermes_drm_node(path: &str) -> bool {
     };
     let mut name_buf = [0u8; 64];
     let mut ver = DrmVersion {
-        version_major: 0,
-        version_minor: 0,
-        version_patchlevel: 0,
         name_len: name_buf.len() - 1,
         name: name_buf.as_mut_ptr() as *mut libc::c_char,
-        date_len: 0,
-        date: std::ptr::null_mut(),
-        desc_len: 0,
-        desc: std::ptr::null_mut(),
+        ..Default::default()
     };
     let rc = unsafe { libc::ioctl(file.as_raw_fd(), DRM_IOCTL_VERSION, &mut ver) };
     if rc < 0 {

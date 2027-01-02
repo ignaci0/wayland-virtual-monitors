@@ -153,7 +153,7 @@ const GL_RGBA: GLenum = 0x1908;
 const GL_UNPACK_ALIGNMENT: GLenum = 0x0CF5;
 const GL_TRIANGLE_STRIP: GLenum = 0x0005;
 const GL_BLEND: GLenum = 0x0BE2;
-const GL_SRC_ALPHA: GLenum = 0x0302;
+const GL_ONE: GLenum = 0x0001;
 const GL_ONE_MINUS_SRC_ALPHA: GLenum = 0x0303;
 
 type FnEglGetProcAddress = unsafe extern "C" fn(*const c_char) -> *const c_void;
@@ -571,6 +571,20 @@ impl GlesCompositor {
                      );
                      vec3 lin2020 = max(to2020 * lin709, vec3(0.0)) * (203.0 / 10000.0);
                      col.rgb = linear_to_pq(lin2020);
+                 } else if (u_mode == 2) {
+                     // Premultiplied SDR ARGB8888 cursor -> unpremultiply, convert to BT.2020 PQ, re-premultiply
+                     float a = col.a;
+                     if (a > 0.0001) {
+                         vec3 straight = clamp(col.rgb / a, 0.0, 1.0);
+                         vec3 lin709 = srgb_to_linear(straight);
+                         mat3 to2020 = mat3(
+                             0.6274040, 0.0690970, 0.0163916,
+                             0.3292820, 0.9195400, 0.0880132,
+                             0.0433136, 0.0113612, 0.8955950
+                         );
+                         vec3 lin2020 = max(to2020 * lin709, vec3(0.0)) * (203.0 / 10000.0);
+                         col.rgb = linear_to_pq(lin2020) * a;
+                     }
                  }
                  gl_FragColor = col;
              }",
@@ -764,8 +778,9 @@ impl GlesCompositor {
         let plane_fds = [dmabuf.as_raw_fd()];
         unsafe {
             (self.gl_enable)(GL_BLEND);
-            (self.gl_blend_func)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            (self.gl_uniform1i)(self.mode_uni, if convert_sdr_to_pq { 1 } else { 0 });
+            // DRM cursor planes use premultiplied ARGB8888 alpha.
+            (self.gl_blend_func)(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            (self.gl_uniform1i)(self.mode_uni, if convert_sdr_to_pq { 2 } else { 0 });
             self.blit_dmabuf(
                 &plane_fds,
                 cursor.width,
@@ -883,6 +898,7 @@ impl GlesCompositor {
             (self.gl_tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             (self.gl_egl_image_target_tex)(GL_TEXTURE_2D, image);
             imported_image = Some(image);
+            self.cpu_fallback_active.store(false, Ordering::Relaxed);
         } else {
             // Cross-GPU mixed-vendor fallback (e.g. Intel/AMD iGPU <-> NVIDIA dGPU):
             // copy linear DMA-BUF through system RAM via DMA_BUF_IOCTL_SYNC + mmap -> glTexImage2D.
@@ -1213,6 +1229,12 @@ fn wait_sync_file(fd: c_int, timeout_ms: c_int) {
 }
 
 unsafe fn load_egl_ext<T: Copy>(get_proc: FnEglGetProcAddress, name: &str) -> Result<T> {
+    const {
+        assert!(
+            std::mem::size_of::<T>() == std::mem::size_of::<*const c_void>(),
+            "EGL extension target type must match function pointer size"
+        );
+    }
     let cname = CString::new(name)?;
     let ptr = get_proc(cname.as_ptr());
     if ptr.is_null() {
