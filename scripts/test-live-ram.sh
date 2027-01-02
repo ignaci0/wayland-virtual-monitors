@@ -24,7 +24,12 @@ cmd="${1:-start}"
 
 case "$cmd" in
     start)
-        if [[ ! -f "$KO_PATH" ]]; then
+        if [[ ! -d /sys/module/hermes_kms && ! -f "$KO_PATH" ]]; then
+            if [[ ! -f "$REPO_DIR/third_party/Hermes-KMS/Makefile" ]]; then
+                echo "Hermes-KMS not found at $REPO_DIR/third_party/Hermes-KMS." >&2
+                echo "Clone it first: git clone https://github.com/Open-Pantheon/Hermes-KMS third_party/Hermes-KMS" >&2
+                exit 1
+            fi
             make -C "$REPO_DIR/third_party/Hermes-KMS"
         fi
         if [[ ! -x "$PRESENTER" ]]; then
@@ -44,6 +49,7 @@ case "$cmd" in
             case "$(basename "$d")" in *-*) continue;; esac
             if readlink -f "$d/device/driver" 2>/dev/null | grep -q hermes; then continue; fi
             for st in "$d"/card*-*/status; do
+                case "$st" in *-Writeback-*) continue;; esac
                 if [[ -f "$st" && "$(cat "$st")" == "connected" ]]; then
                     DETECTED_CARD="$(basename "$d")"
                     break 2
@@ -63,9 +69,14 @@ case "$cmd" in
 
         echo "[3/5] Stopping display-manager to release DRM master on /dev/dri/$DETECTED_CARD..."
         systemctl stop display-manager || true
-        # Stop any active kmscon consoles holding card1
+        # Stop any active kmscon consoles holding the physical card
         systemctl stop 'kmsconvt@*.service' || true
-        sleep 1
+        for _ in $(seq 1 50); do
+            if ! systemctl is-active --quiet display-manager; then
+                break
+            fi
+            sleep 0.2
+        done
 
         echo "[4/5] Starting $UNIT (with auto-restart on failure)..."
         systemctl stop "$UNIT" 2>/dev/null || true
@@ -79,9 +90,17 @@ case "$cmd" in
             -p RestartSec=1 \
             "${ON_FAILURE_ARGS[@]}" \
             "$PRESENTER" --config "$CONFIG"
-        sleep 1
 
-        if ! systemctl is-active --quiet "$UNIT"; then
+        UNIT_ACTIVE=0
+        for _ in $(seq 1 50); do
+            if systemctl is-active --quiet "$UNIT"; then
+                UNIT_ACTIVE=1
+                break
+            fi
+            sleep 0.2
+        done
+
+        if [[ "$UNIT_ACTIVE" -ne 1 ]]; then
             echo "ERROR: $UNIT failed to start! Rolling back automatically..." >&2
             journalctl -u "$UNIT" -n 30 --no-pager >&2 || true
             rm -f "$RAM_RULE"

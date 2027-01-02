@@ -16,7 +16,7 @@ RPM_TOPDIR       = $(CURDIR)/$(DIST_DIR)/rpmbuild
 TARBALL          = $(DIST_DIR)/$(NAME)-$(VERSION).tar.gz
 VENDOR_TARBALL   = $(DIST_DIR)/$(NAME)-$(VERSION)-vendor.tar.gz
 
-.PHONY: all build test install install-services install-dkms uninstall-dkms uninstall-services uninstall dist dist-vendor rpm clean
+.PHONY: all build test check install install-services install-dkms uninstall-dkms uninstall-services uninstall dist dist-vendor rpm clean
 
 all: build
 
@@ -30,8 +30,16 @@ build:
 test:
 	$(CARGO) test --workspace
 
+check: test
+
 # Safe install: binaries, desktop entry, and default config ONLY (no systemd/udev changes).
 install:
+	@for bin in vmon-presenter vmonctl vmon-gui; do \
+		if [ ! -x "target/release/$$bin" ]; then \
+			echo "Missing target/release/$$bin — run 'make build' first." >&2; \
+			exit 1; \
+		fi; \
+	done
 	$(INSTALL) -Dm755 target/release/vmon-presenter "$(DESTDIR)$(PREFIX)/bin/vmon-presenter"
 	$(INSTALL) -Dm755 target/release/vmonctl "$(DESTDIR)$(PREFIX)/bin/vmonctl"
 	$(INSTALL) -Dm755 target/release/vmon-gui "$(DESTDIR)$(PREFIX)/bin/vmon-gui"
@@ -77,6 +85,7 @@ install-services:
 			case "$$(basename "$$d")" in *-*) continue;; esac; \
 			if readlink -f "$$d/device/driver" 2>/dev/null | grep -q hermes; then continue; fi; \
 			for st in "$$d"/card*-*/status; do \
+				case "$$st" in *-Writeback-*) continue;; esac; \
 				if [ -f "$$st" ] && [ "$$(cat "$$st")" = "connected" ]; then \
 					DETECTED_CARD="$$(basename "$$d")"; break 2; \
 				fi; \

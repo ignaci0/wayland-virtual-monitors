@@ -14,7 +14,12 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
-if [[ ! -f "$KO_PATH" ]]; then
+if [[ ! -d /sys/module/hermes_kms && ! -f "$KO_PATH" ]]; then
+    if [[ ! -f "$REPO_DIR/third_party/Hermes-KMS/Makefile" ]]; then
+        echo "Hermes-KMS not found at $REPO_DIR/third_party/Hermes-KMS." >&2
+        echo "Clone it first: git clone https://github.com/Open-Pantheon/Hermes-KMS third_party/Hermes-KMS" >&2
+        exit 1
+    fi
     echo "Building hermes_kms.ko..."
     make -C "$REPO_DIR/third_party/Hermes-KMS"
 fi

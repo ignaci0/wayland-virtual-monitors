@@ -5,6 +5,6 @@ Comment=Configure software-defined virtual monitors on Wayland
 Exec=/usr/local/bin/vmon-gui
 Icon=io.github.wayland_virtual_monitors.VmonGui
 Terminal=false
-Categories=Settings;HardwareSettings;System;
+Categories=Settings;HardwareSettings;
 Keywords=monitor;display;ultrawide;wayland;split;virtual;
 StartupWMClass=io.github.wayland_virtual_monitors.VmonGui
