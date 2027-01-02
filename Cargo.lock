@@ -1673,7 +1673,6 @@ dependencies = [
 name = "vmon-gui"
 version = "0.4.0"
 dependencies = [
- "anyhow",
  "gtk4",
  "vmon-core",
 ]

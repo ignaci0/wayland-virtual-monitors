@@ -5,6 +5,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 gtk4 = "0.9"
 vmon-core = { path = "../vmon-core" }
