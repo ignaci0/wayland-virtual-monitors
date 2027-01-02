@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::config::VirtualMonitorRect;
+use crate::config::{card_basename, VirtualMonitorRect};
 
 const MAX_IPC_MESSAGE_BYTES: usize = 1024 * 1024;
 
@@ -76,6 +76,36 @@ pub struct DisplayStatus {
     #[serde(default)]
     pub cpu_fallback_active: bool,
     pub outputs: Vec<OutputStatus>,
+}
+
+/// Resolve a display selector (`id`, `/dev/dri/cardN:connector`, `cardN:connector`, or unique
+/// `connector`) against live daemon `DisplayStatus` entries.
+pub fn find_display_status_index(displays: &[DisplayStatus], selector: &str) -> Result<usize> {
+    let sel = selector.trim();
+    for (i, d) in displays.iter().enumerate() {
+        if d.id == sel {
+            return Ok(i);
+        }
+        if format!("{}:{}", d.physical_card, d.physical_connector) == sel {
+            return Ok(i);
+        }
+        if let Some(base) = card_basename(&d.physical_card) {
+            if format!("{base}:{}", d.physical_connector) == sel {
+                return Ok(i);
+            }
+        }
+    }
+    let conn_matches: Vec<usize> = displays
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.physical_connector == sel)
+        .map(|(i, _)| i)
+        .collect();
+    match conn_matches.len() {
+        1 => Ok(conn_matches[0]),
+        0 => bail!("unknown display '{sel}'"),
+        _ => bail!("ambiguous connector '{sel}'; qualify with card name (e.g. 'card1:{sel}')"),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -204,5 +234,36 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn find_display_status_index_matches_id_card_connector_and_detects_ambiguity() {
+        let make = |id: &str, card: &str, conn: &str| DisplayStatus {
+            id: id.into(),
+            physical_card: card.into(),
+            physical_connector: conn.into(),
+            physical_width: 1920,
+            physical_height: 1080,
+            physical_refresh_hz: 60,
+            active_layout: "fullscreen".into(),
+            hermes_card: "/dev/dri/card2".into(),
+            hermes_render_node: "/dev/dri/renderD129".into(),
+            presents_total: 0,
+            max_outputs: 4,
+            passthrough: false,
+            cpu_fallback_active: false,
+            outputs: Vec::new(),
+        };
+        let list = vec![
+            make("primary", "/dev/dri/card1", "DP-1"),
+            make("secondary", "/dev/dri/card0", "DP-1"),
+        ];
+        assert_eq!(find_display_status_index(&list, "primary").unwrap(), 0);
+        assert_eq!(find_display_status_index(&list, "card0:DP-1").unwrap(), 1);
+        assert_eq!(
+            find_display_status_index(&list, "/dev/dri/card1:DP-1").unwrap(),
+            0
+        );
+        assert!(find_display_status_index(&list, "DP-1").is_err());
     }
 }

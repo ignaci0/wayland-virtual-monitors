@@ -105,13 +105,13 @@ fn load_udev_rule_template_in(root: &Path) -> String {
     UDEV_RULE_SRC.to_string()
 }
 
-/// Replace the `KERNEL=="cardN"` template line with one rule line per target card name
-/// (e.g. `["card0", "card1"]`).
+/// Replace the `KERNEL=="cardN"` template line with one rule line per validated target card name
+/// (e.g. `["card0", "card1"]`). Non-`^card[0-9]+$` entries are rejected to prevent udev injection.
 pub fn render_udev_rules_for_cards(template: &str, card_names: &[String]) -> String {
     let mut unique: Vec<&str> = Vec::new();
     for c in card_names {
         let trimmed = c.trim();
-        if !trimmed.is_empty() && !unique.contains(&trimmed) {
+        if crate::config::is_valid_card_name(trimmed) && !unique.contains(&trimmed) {
             unique.push(trimmed);
         }
     }
@@ -465,6 +465,36 @@ pub fn disable_unit(unit_name: &str) -> Result<String> {
     Ok(format!("Disabled {unit_name} from starting on boot."))
 }
 
+/// Parse any active `KERNEL=="cardN"` card names from `/etc/udev/rules.d/99-vmon-seat.rules`
+/// or `/run/udev/rules.d/99-vmon-seat.rules`.
+pub fn read_isolated_cards_from_udev_rules() -> Vec<String> {
+    let mut cards = Vec::new();
+    for path in [UDEV_RULE_PATH, RAM_UDEV_RULE_PATH] {
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some(pos) = trimmed.find("KERNEL==\"card") {
+                let rest = &trimmed[pos + "KERNEL==\"".len()..];
+                if let Some(end) = rest.find('"') {
+                    let cand = &rest[..end];
+                    if crate::config::is_valid_card_name(cand)
+                        && !cards.iter().any(|c| c == cand)
+                    {
+                        cards.push(cand.to_string());
+                    }
+                }
+            }
+        }
+    }
+    cards.sort();
+    cards
+}
+
 /// Core filesystem installation logic parameterized by `root` for sandboxed testing.
 fn install_system_files_in(
     root: &Path,
@@ -474,7 +504,7 @@ fn install_system_files_in(
     let usr_packaged = is_usr_packaged_in(root);
 
     if !usr_packaged {
-        // 1. Install binaries from bin_source_dir into /usr/local/bin
+        // 1. Install binaries atomically (temp file + rename avoids ETXTBSY on running binaries)
         let bin_dir = root_path(root, BIN_DIR);
         fs::create_dir_all(&bin_dir).context("create /usr/local/bin")?;
         for bin_name in ["vmon-presenter", "vmonctl", "vmon-gui"] {
@@ -484,9 +514,21 @@ fn install_system_files_in(
             }
             let dst = bin_dir.join(bin_name);
             if src != dst {
-                fs::copy(&src, &dst)
-                    .with_context(|| format!("copy {} -> {}", src.display(), dst.display()))?;
-                fs::set_permissions(&dst, fs::Permissions::from_mode(0o755))?;
+                let tmp = bin_dir.join(format!(".{bin_name}.tmp.{}", std::process::id()));
+                let res = (|| -> Result<()> {
+                    fs::copy(&src, &tmp).with_context(|| {
+                        format!("copy {} -> {}", src.display(), tmp.display())
+                    })?;
+                    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+                    fs::rename(&tmp, &dst).with_context(|| {
+                        format!("rename {} -> {}", tmp.display(), dst.display())
+                    })?;
+                    Ok(())
+                })();
+                if let Err(err) = res {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
             }
         }
 
@@ -532,12 +574,16 @@ fn install_system_files_in(
         if !src_cfg.exists() {
             bail!("source config file not found: {}", src_cfg.display());
         }
+        VmonConfig::from_file(src_cfg)
+            .with_context(|| format!("source config file {} is invalid", src_cfg.display()))?;
         if src_cfg != sys_cfg {
-            fs::copy(src_cfg, &sys_cfg)
-                .with_context(|| format!("copy {} -> {}", src_cfg.display(), sys_cfg.display()))?;
+            let content = fs::read(src_cfg)
+                .with_context(|| format!("read {}", src_cfg.display()))?;
+            write_atomic_file_mode(&sys_cfg, &content, 0o644)?;
         }
     } else if !sys_cfg.exists() {
-        fs::write(&sys_cfg, DEFAULT_CONFIG_SRC).context("write /etc/vmon/config.toml")?;
+        write_atomic_file_mode(&sys_cfg, DEFAULT_CONFIG_SRC.as_bytes(), 0o644)
+            .context("write /etc/vmon/config.toml")?;
     }
     fs::set_permissions(&sys_cfg, fs::Permissions::from_mode(0o644))?;
 
@@ -1007,6 +1053,8 @@ pub fn start_ram_test(bin_source_dir: &Path, config_path: &Path) -> Result<Strin
     if !config_path.exists() {
         bail!("config file not found at {}", config_path.display());
     }
+    VmonConfig::from_file(config_path)
+        .with_context(|| format!("config file {} is invalid", config_path.display()))?;
 
     // Detach into our own session so stopping display-manager cannot kill us mid-switch.
     unsafe {
@@ -1486,6 +1534,11 @@ mod tests {
                 &["card0".to_string(), "card1".to_string(), "card0".to_string()]
             ),
             "SUBSYSTEM==\"drm\", KERNEL==\"card0\", ENV{DEVTYPE}==\"drm_minor\", TAG-=\"seat\"\nSUBSYSTEM==\"drm\", KERNEL==\"card1\", ENV{DEVTYPE}==\"drm_minor\", TAG-=\"seat\"\n"
+        );
+        // Rejects injected udev syntax, falling back to unmodified template when no valid cards exist.
+        assert_eq!(
+            render_udev_rules_for_cards(tpl, &["card1\", MODE=\"0666".to_string()]),
+            tpl
         );
     }
 

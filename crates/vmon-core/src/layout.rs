@@ -96,6 +96,21 @@ pub fn split_monitor_in_list(
     let mut out = monitors.to_vec();
     let orig = out.remove(idx);
 
+    let mut used_names: std::collections::HashSet<String> =
+        out.iter().map(|m| m.name.clone()).collect();
+    let mut alloc_name = |base: String| -> String {
+        if used_names.insert(base.clone()) {
+            return base;
+        }
+        for n in 2u32.. {
+            let cand = format!("{base}-{n}");
+            if used_names.insert(cand.clone()) {
+                return cand;
+            }
+        }
+        unreachable!()
+    };
+
     let (first, second) = match direction {
         SplitDirection::Horizontal => {
             let h1 = (((orig.height as f32 * ratio).round() as u32) & !1).max(64);
@@ -103,9 +118,11 @@ pub fn split_monitor_in_list(
             if h2 < 64 {
                 bail!("monitor '{}' is too short to split horizontally", orig.name);
             }
+            let name1 = alloc_name(format!("{}-top", orig.name));
+            let name2 = alloc_name(format!("{}-bottom", orig.name));
             (
                 VirtualMonitorRect {
-                    name: format!("{}-top", orig.name),
+                    name: name1,
                     x: orig.x,
                     y: orig.y,
                     width: orig.width,
@@ -113,7 +130,7 @@ pub fn split_monitor_in_list(
                     refresh_hz: orig.refresh_hz,
                 },
                 VirtualMonitorRect {
-                    name: format!("{}-bottom", orig.name),
+                    name: name2,
                     x: orig.x,
                     y: orig.y + h1,
                     width: orig.width,
@@ -128,9 +145,11 @@ pub fn split_monitor_in_list(
             if w2 < 64 {
                 bail!("monitor '{}' is too narrow to split vertically", orig.name);
             }
+            let name1 = alloc_name(format!("{}-left", orig.name));
+            let name2 = alloc_name(format!("{}-right", orig.name));
             (
                 VirtualMonitorRect {
-                    name: format!("{}-left", orig.name),
+                    name: name1,
                     x: orig.x,
                     y: orig.y,
                     width: w1,
@@ -138,7 +157,7 @@ pub fn split_monitor_in_list(
                     refresh_hz: orig.refresh_hz,
                 },
                 VirtualMonitorRect {
-                    name: format!("{}-right", orig.name),
+                    name: name2,
                     x: orig.x + w1,
                     y: orig.y,
                     width: w2,
@@ -758,5 +777,30 @@ mod tests {
         };
         assert!(!clamp_to_physical(&mut m, 32, 32));
         assert_eq!((m.width, m.height), (32, 32));
+    }
+
+    #[test]
+    fn split_deduplicates_colliding_generated_names() {
+        let base = vec![
+            VirtualMonitorRect {
+                name: "main".into(),
+                x: 0,
+                y: 0,
+                width: 1000,
+                height: 1000,
+                refresh_hz: 0,
+            },
+            VirtualMonitorRect {
+                name: "main-left".into(),
+                x: 1000,
+                y: 0,
+                width: 1000,
+                height: 1000,
+                refresh_hz: 0,
+            },
+        ];
+        let (_, res) = split_monitor_in_list(&base, "main", SplitDirection::Vertical, 0.5, 4).unwrap();
+        let names: Vec<&str> = res.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["main-left-2", "main-right", "main-left"]);
     }
 }

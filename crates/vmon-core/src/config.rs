@@ -322,8 +322,12 @@ impl DisplayConfig {
     pub fn layouts_match(&self, other: &Self) -> bool {
         self.card == other.card
             && self.connector == other.connector
+            && self.width == other.width
+            && self.height == other.height
+            && self.refresh_hz == other.refresh_hz
             && self.passthrough == other.passthrough
             && self.default_layout == other.default_layout
+            && self.virtual_driver == other.virtual_driver
             && self.ordered_layout_names() == other.ordered_layout_names()
             && self.layouts == other.layouts
     }
@@ -424,14 +428,28 @@ const MAX_REFRESH_HZ: u32 = 1000;
 const MAX_DRIVER_STR_LEN: usize = 64;
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Extract basename like `"card1"` from `"/dev/dri/card1"`.
-pub fn card_basename(card: &str) -> Option<&str> {
-    let base = Path::new(card).file_name()?.to_str()?;
-    if base.starts_with("card") {
-        Some(base)
-    } else {
-        None
+/// Return `true` when `name` matches `^card[0-9]+$` (safe DRM primary card basename for udev).
+pub fn is_valid_card_name(name: &str) -> bool {
+    name.strip_prefix("card")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Return `true` when `card` is `"auto"` or `"/dev/dri/card<digits>"`.
+pub fn is_valid_card_spec(card: &str) -> bool {
+    if card == "auto" {
+        return true;
     }
+    card.strip_prefix("/dev/dri/")
+        .is_some_and(is_valid_card_name)
+}
+
+/// Extract validated basename like `"card1"` from `"/dev/dri/card1"` (or `"card1"`).
+pub fn card_basename(card: &str) -> Option<&str> {
+    if is_valid_card_name(card) {
+        return Some(card);
+    }
+    card.strip_prefix("/dev/dri/")
+        .filter(|base| is_valid_card_name(base))
 }
 
 /// Derive a safe Hermes-KMS configfs group name from a display identifier.
@@ -720,10 +738,13 @@ impl VmonConfig {
         self.displays.last_mut().expect("just pushed")
     }
 
-    /// Return `true` when every configured display has matching `default_layout`,
-    /// `layout_order`, and per-connector `layouts`.
+    /// Return `true` when both configs match across top-level settings and every configured display
+    /// (hardware mode, driver settings, passthrough, `default_layout`, order, and layouts).
     pub fn layouts_match(&self, other: &Self) -> bool {
-        if self.displays.len() != other.displays.len() {
+        if self.socket_path != other.socket_path
+            || self.auto_passthrough_siblings != other.auto_passthrough_siblings
+            || self.displays.len() != other.displays.len()
+        {
             return false;
         }
         for (i, a) in self.displays.iter().enumerate() {
@@ -736,7 +757,9 @@ impl VmonConfig {
             else {
                 return false;
             };
-            let _ = j;
+            if a.effective_configfs_group(i) != b.effective_configfs_group(j) {
+                return false;
+            }
             if !a.layouts_match(b) {
                 return false;
             }
@@ -789,14 +812,10 @@ impl VmonConfig {
                 )));
             }
 
-            if disp.card.trim().is_empty()
-                || disp
-                    .card
-                    .chars()
-                    .any(|c| c == '\0' || c == '\n' || c == '\r')
-            {
+            if !is_valid_card_spec(&disp.card) {
                 return Err(ConfigError::Validation(format!(
-                    "display '{eff_id}' card must be non-empty (e.g. \"auto\" or \"/dev/dri/card1\")"
+                    "display '{eff_id}' card '{}' must be \"auto\" or \"/dev/dri/card<N>\"",
+                    disp.card
                 )));
             }
 
@@ -1120,5 +1139,48 @@ height = 0
         assert_eq!(cfg.displays[0].card, "/dev/dri/card1");
         assert_eq!(cfg.displays[1].card, "/dev/dri/card0");
         cfg.validate().expect("two materialized displays should validate");
+    }
+
+    #[test]
+    fn rejects_udev_injection_in_card_field_and_basename() {
+        assert_eq!(card_basename("/dev/dri/card1"), Some("card1"));
+        assert_eq!(card_basename("card0"), Some("card0"));
+        assert_eq!(card_basename("card1\", MODE=\"0666"), None);
+        assert_eq!(card_basename("/dev/dri/card1\", MODE=\"0666"), None);
+        assert_eq!(card_basename("/tmp/card1"), None);
+
+        let raw = r#"
+[[displays]]
+id = "bad"
+card = 'card1", MODE="0666", OWNER="1000'
+connector = "DP-1"
+[displays.layouts.fullscreen]
+[[displays.layouts.fullscreen.monitors]]
+name = "main"
+x = 0
+y = 0
+width = 0
+height = 0
+"#;
+        let cfg: VmonConfig = toml::from_str(raw).unwrap();
+        assert!(cfg.validate().unwrap_err().to_string().contains("/dev/dri/card<N>"));
+    }
+
+    #[test]
+    fn layouts_match_detects_driver_and_top_level_setting_changes() {
+        let a: VmonConfig = toml::from_str(include_str!("../../../config/default.toml")).unwrap();
+        let mut b = a.clone();
+        assert!(a.layouts_match(&b));
+
+        b.displays[0].virtual_driver.hdr_enable = false;
+        assert!(!a.layouts_match(&b));
+
+        b = a.clone();
+        b.auto_passthrough_siblings = false;
+        assert!(!a.layouts_match(&b));
+
+        b = a.clone();
+        b.displays[0].refresh_hz = 120;
+        assert!(!a.layouts_match(&b));
     }
 }
