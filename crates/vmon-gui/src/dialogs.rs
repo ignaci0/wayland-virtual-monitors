@@ -90,7 +90,19 @@ pub fn show_error_dialog(parent: &ApplicationWindow, title: &str, details: &str)
     close_btn.connect_clicked(move |_| dlg_close.close());
 
     dialog.set_child(Some(&vbox));
+    dialog.set_default_widget(Some(&close_btn));
+    GtkWindowExt::set_focus(&dialog, Some(&close_btn));
+    {
+        let close_for_map = close_btn.clone();
+        let msg_for_map = msg.clone();
+        dialog.connect_map(move |_| {
+            close_for_map.grab_focus();
+            msg_for_map.select_region(0, 0);
+        });
+    }
     dialog.present();
+    close_btn.grab_focus();
+    msg.select_region(0, 0);
 }
 
 pub fn confirm_destructive_action(
