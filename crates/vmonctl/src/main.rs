@@ -13,6 +13,7 @@ use vmon_core::systemd;
 #[derive(Debug, Parser)]
 #[command(
     name = "vmonctl",
+    version,
     about = "Control CLI for Wayland Virtual Monitors (vmon-presenter)"
 )]
 struct Cli {
@@ -52,15 +53,45 @@ enum ServiceAction {
     DaemonReload,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum SystemAction {
+#[derive(Debug, Subcommand)]
+enum SystemCommand {
+    /// Show installation status of systemd units, udev rules, binaries, config, and Hermes-KMS
     Status,
-    Install,
+    /// Install permanent systemd units, udev rule, binaries, and config
+    Install {
+        /// Also enable vmon-presenter.service on boot when installing
+        #[arg(long)]
+        enable: bool,
+        /// Source config.toml path to install to /etc/vmon/config.toml (defaults to active user/system config)
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Disable and remove permanent systemd units, fallback script, and udev seat rule
     Uninstall,
-    TestStart,
+    /// Start non-persistent RAM-only test mode (/run/udev/rules.d)
+    TestStart {
+        /// Config file path to run vmon-presenter-test.service with (defaults to active user/system config)
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Stop RAM-only test mode and restore the native display
     TestStop,
-    SyncConfig,
-    SyncGdmMonitors,
+    /// Validate and atomically copy user config to /etc/vmon/config.toml and reload daemon
+    SyncConfig {
+        /// Source config.toml path (defaults to ~/.config/vmon/config.toml)
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Internal flag used during self-invocation to avoid reloading twice
+        #[arg(long, hide = true)]
+        no_reload: bool,
+    },
+    /// Copy user GNOME/Mutter monitors.xml to GDM login screen configuration
+    SyncGdmMonitors {
+        /// Source monitors.xml path (defaults to ~/.config/monitors.xml)
+        #[arg(long)]
+        monitors_xml: Option<PathBuf>,
+    },
+    /// Remove monitors.xml from GDM login screen configuration
     ClearGdmMonitors,
 }
 
@@ -127,19 +158,8 @@ enum Commands {
     },
     /// Install or uninstall permanent systemd units, udev rule, binaries, and config
     System {
-        action: SystemAction,
-        /// Also enable vmon-presenter.service on boot when installing
-        #[arg(long)]
-        enable: bool,
-        /// Source monitors.xml path for sync-gdm-monitors (defaults to ~/.config/monitors.xml)
-        #[arg(long)]
-        monitors_xml: Option<PathBuf>,
-        /// Source config.toml path for sync-config (defaults to ~/.config/vmon/config.toml)
-        #[arg(long)]
-        config: Option<PathBuf>,
-        /// Internal flag used during self-invocation to avoid reloading twice
-        #[arg(long, hide = true)]
-        no_reload: bool,
+        #[command(subcommand)]
+        action: SystemCommand,
     },
     /// Gracefully stop vmon-presenter
     Shutdown,
@@ -455,14 +475,8 @@ fn main() -> Result<()> {
                 ServiceAction::DaemonReload => println!("{}", systemd::reload_daemon()?),
             }
         }
-        Commands::System {
-            action,
-            enable,
-            monitors_xml,
-            config,
-            no_reload,
-        } => match action {
-            SystemAction::Status => {
+        Commands::System { action } => match action {
+            SystemCommand::Status => {
                 let st = systemd::InstallationStatus::probe();
                 println!(
                     "Systemd units:      {}",
@@ -549,44 +563,61 @@ fn main() -> Result<()> {
                     );
                 }
             }
-            SystemAction::Install => {
+            SystemCommand::Install { enable, config } => {
+                let resolved_cfg = config.unwrap_or_else(VmonConfig::find_default_path);
                 if systemd::is_root() {
                     let exe = std::env::current_exe()?;
                     let bin_dir = exe.parent().unwrap_or(std::path::Path::new("."));
-                    let cfg = VmonConfig::find_default_path();
                     println!(
                         "{}",
-                        systemd::install_system_files(bin_dir, Some(&cfg), enable)?
+                        systemd::install_system_files(bin_dir, Some(&resolved_cfg), enable)?
                     );
                 } else {
-                    let mut args = vec!["system", "install"];
+                    let canon = std::fs::canonicalize(&resolved_cfg).map_err(|e| {
+                        anyhow::anyhow!("failed to resolve {}: {e}", resolved_cfg.display())
+                    })?;
+                    let cfg_str = canon
+                        .to_str()
+                        .ok_or_else(|| anyhow::anyhow!("config path is not valid UTF-8"))?;
+                    let mut args = vec!["system", "install", "--config", cfg_str];
                     if enable {
                         args.push("--enable");
                     }
                     println!("{}", systemd::run_self_privileged(&args)?);
                 }
             }
-            SystemAction::Uninstall => {
+            SystemCommand::Uninstall => {
                 if systemd::is_root() {
                     println!("{}", systemd::uninstall_system_files()?);
                 } else {
                     println!("{}", systemd::run_self_privileged(&["system", "uninstall"])?);
                 }
             }
-            SystemAction::TestStart => {
+            SystemCommand::TestStart { config } => {
+                let resolved_cfg = config.unwrap_or_else(VmonConfig::find_default_path);
                 if systemd::is_root() {
                     let exe = std::env::current_exe()?;
                     let bin_dir = exe.parent().unwrap_or(std::path::Path::new("."));
-                    let cfg = VmonConfig::find_default_path();
-                    println!("{}", systemd::start_ram_test(bin_dir, &cfg)?);
+                    println!("{}", systemd::start_ram_test(bin_dir, &resolved_cfg)?);
                 } else {
+                    let canon = std::fs::canonicalize(&resolved_cfg).map_err(|e| {
+                        anyhow::anyhow!("failed to resolve {}: {e}", resolved_cfg.display())
+                    })?;
+                    let cfg_str = canon
+                        .to_str()
+                        .ok_or_else(|| anyhow::anyhow!("config path is not valid UTF-8"))?;
                     println!(
                         "{}",
-                        systemd::spawn_self_privileged_detached(&["system", "test-start"])?
+                        systemd::spawn_self_privileged_detached(&[
+                            "system",
+                            "test-start",
+                            "--config",
+                            cfg_str,
+                        ])?
                     );
                 }
             }
-            SystemAction::TestStop => {
+            SystemCommand::TestStop => {
                 if systemd::is_root() {
                     println!("{}", systemd::stop_ram_test()?);
                 } else {
@@ -596,7 +627,7 @@ fn main() -> Result<()> {
                     );
                 }
             }
-            SystemAction::SyncConfig => {
+            SystemCommand::SyncConfig { config, no_reload } => {
                 let src_path = config
                     .or_else(VmonConfig::user_config_path)
                     .ok_or_else(|| {
@@ -631,7 +662,7 @@ fn main() -> Result<()> {
                     }
                 }
             }
-            SystemAction::SyncGdmMonitors => {
+            SystemCommand::SyncGdmMonitors { monitors_xml } => {
                 let src_path = monitors_xml
                     .or_else(systemd::user_monitors_xml_path)
                     .ok_or_else(|| {
@@ -659,7 +690,7 @@ fn main() -> Result<()> {
                     );
                 }
             }
-            SystemAction::ClearGdmMonitors => {
+            SystemCommand::ClearGdmMonitors => {
                 if systemd::is_root() {
                     println!("{}", systemd::remove_gdm_monitors_xml()?);
                 } else {
@@ -676,4 +707,111 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_split_ratio_rejects_non_finite_and_out_of_range() {
+        assert!((parse_split_ratio("0.5").unwrap() - 0.5).abs() < f32::EPSILON);
+        assert!(parse_split_ratio("0.1").is_ok());
+        assert!(parse_split_ratio("0.9").is_ok());
+        assert!(parse_split_ratio("0.05").is_err());
+        assert!(parse_split_ratio("0.95").is_err());
+        assert!(parse_split_ratio("NaN").is_err());
+        assert!(parse_split_ratio("inf").is_err());
+        assert!(parse_split_ratio("-inf").is_err());
+    }
+
+    #[test]
+    fn system_subcommands_scope_flags_correctly() {
+        // Valid subcommand-specific flags parse cleanly
+        let parsed = Cli::try_parse_from([
+            "vmonctl",
+            "system",
+            "install",
+            "--enable",
+            "--config",
+            "/tmp/test.toml",
+        ])
+        .unwrap();
+        match parsed.command {
+            Commands::System {
+                action: SystemCommand::Install { enable, config },
+            } => {
+                assert!(enable);
+                assert_eq!(config, Some(PathBuf::from("/tmp/test.toml")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let test_start = Cli::try_parse_from([
+            "vmonctl",
+            "system",
+            "test-start",
+            "--config",
+            "/tmp/custom.toml",
+        ])
+        .unwrap();
+        assert!(matches!(
+            test_start.command,
+            Commands::System {
+                action: SystemCommand::TestStart { config: Some(_) }
+            }
+        ));
+
+        // --enable is rejected on `system status`
+        assert!(Cli::try_parse_from(["vmonctl", "system", "status", "--enable"]).is_err());
+        // --monitors-xml is rejected on `system sync-config`
+        assert!(Cli::try_parse_from([
+            "vmonctl",
+            "system",
+            "sync-config",
+            "--monitors-xml",
+            "/tmp/m.xml",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn split_and_service_flags_parse_as_expected() {
+        assert!(Cli::try_parse_from(["vmonctl", "split", "left", "vertical", "-r", "NaN"]).is_err());
+        let ok = Cli::try_parse_from([
+            "vmonctl",
+            "split",
+            "left",
+            "horizontal",
+            "--ratio",
+            "0.4",
+            "--display",
+            "card1:DP-1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            ok.command,
+            Commands::Split {
+                display: Some(_),
+                ratio: Some(_),
+                ..
+            }
+        ));
+
+        let svc = Cli::try_parse_from([
+            "vmonctl",
+            "service",
+            "status",
+            "--unit",
+            "vmon-presenter-test.service",
+        ])
+        .unwrap();
+        assert!(matches!(
+            svc.command,
+            Commands::Service {
+                action: ServiceAction::Status,
+                unit: Some(_),
+            }
+        ));
+    }
 }
