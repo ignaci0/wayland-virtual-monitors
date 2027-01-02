@@ -980,11 +980,289 @@ fn spawn_ipc_server(
     Ok(handle)
 }
 
+fn display_needs_hot_restart(
+    old_cfg: &DisplayConfig,
+    live_output_count: u32,
+    old_passthrough: bool,
+    new_cfg: &DisplayConfig,
+) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    if new_cfg.virtual_driver.max_outputs > live_output_count {
+        reasons.push("max_outputs");
+    }
+    if new_cfg.virtual_driver.hdr_enable != old_cfg.virtual_driver.hdr_enable {
+        reasons.push("hdr_enable");
+    }
+    if new_cfg.virtual_driver.monitor_name != old_cfg.virtual_driver.monitor_name {
+        reasons.push("monitor_name");
+    }
+    if new_cfg.virtual_driver.output_prefix != old_cfg.virtual_driver.output_prefix {
+        reasons.push("output_prefix");
+    }
+    if new_cfg.virtual_driver.auto_physical_mm != old_cfg.virtual_driver.auto_physical_mm {
+        reasons.push("auto_physical_mm");
+    }
+    if new_cfg.width != old_cfg.width
+        || new_cfg.height != old_cfg.height
+        || new_cfg.refresh_hz != old_cfg.refresh_hz
+    {
+        reasons.push("mode");
+    }
+    if new_cfg.passthrough != old_passthrough {
+        reasons.push("passthrough");
+    }
+    reasons
+}
+
+fn match_reload_display_key(
+    display_order: &[String],
+    displays: &[(String, String, String)], // (key, card_path, connector_name)
+    new_disp: &DisplayConfig,
+    new_idx: usize,
+    claimed: &HashSet<String>,
+) -> Option<String> {
+    let eff_id = new_disp.effective_id(new_idx);
+    // 1. Exact ID match in display_order
+    for key in display_order {
+        if claimed.contains(key) {
+            continue;
+        }
+        if key == &eff_id {
+            return Some(key.clone());
+        }
+    }
+    // 2. Exact (card, connector) match
+    if new_disp.card != "auto" && new_disp.connector != "auto" {
+        let target_canon = canonical_card_path(&new_disp.card);
+        let target_base = card_basename(&new_disp.card);
+        for key in display_order {
+            if claimed.contains(key) {
+                continue;
+            }
+            if let Some((_, card_path, conn_name)) = displays.iter().find(|(k, _, _)| k == key) {
+                let card_match = target_canon == *card_path
+                    || (target_base.is_some() && target_base == card_basename(card_path));
+                if card_match && new_disp.connector == *conn_name {
+                    return Some(key.clone());
+                }
+            }
+        }
+    }
+    // 3. Wildcard "auto" fallback in deterministic display_order
+    for key in display_order {
+        if claimed.contains(key) {
+            continue;
+        }
+        if let Some((_, card_path, conn_name)) = displays.iter().find(|(k, _, _)| k == key) {
+            let card_match = new_disp.card == "auto"
+                || canonical_card_path(&new_disp.card) == *card_path
+                || (card_basename(&new_disp.card).is_some()
+                    && card_basename(&new_disp.card) == card_basename(card_path));
+            let conn_match = new_disp.connector == "auto" || new_disp.connector == *conn_name;
+            if card_match && conn_match {
+                return Some(key.clone());
+            }
+        }
+    }
+    None
+}
+
+fn handle_reload_config(
+    shared: &Arc<Mutex<DaemonState>>,
+    running: &Arc<AtomicBool>,
+) -> IpcResponse {
+    let config_path = {
+        let Ok(state) = shared.lock() else {
+            return IpcResponse::Error {
+                message: "internal lock poisoned".to_string(),
+            };
+        };
+        state.config_path.clone()
+    };
+
+    let new_cfg = match VmonConfig::from_file(&config_path) {
+        Ok(c) => c,
+        Err(err) => {
+            return IpcResponse::Error {
+                message: format!("failed to reload config: {err}"),
+            };
+        }
+    };
+
+    struct PendingRestart {
+        key: String,
+        runtime: DisplayRuntime,
+        gpu: Arc<GpuDevice>,
+        cfg_idx: usize,
+        new_disp: DisplayConfig,
+        initial_layout: String,
+        reasons: Vec<&'static str>,
+    }
+
+    let mut restart_notes = Vec::new();
+    let mut updated = 0usize;
+    let mut pending_restarts: Vec<PendingRestart> = Vec::new();
+
+    {
+        let Ok(mut state) = shared.lock() else {
+            return IpcResponse::Error {
+                message: "internal lock poisoned".to_string(),
+            };
+        };
+        if new_cfg.socket_path != state.config.socket_path {
+            restart_notes.push("socket_path".to_string());
+        }
+
+        let snapshot_meta: Vec<(String, String, String)> = state
+            .display_order
+            .iter()
+            .filter_map(|k| {
+                state.displays.get(k).map(|d| {
+                    (
+                        k.clone(),
+                        d.phys_info.card_path.clone(),
+                        d.phys_info.connector_name.clone(),
+                    )
+                })
+            })
+            .collect();
+        let display_order_snapshot = state.display_order.clone();
+        let mut claimed = HashSet::new();
+
+        for (idx, new_disp) in new_cfg.displays.iter().enumerate() {
+            let Some(key) = match_reload_display_key(
+                &display_order_snapshot,
+                &snapshot_meta,
+                new_disp,
+                idx,
+                &claimed,
+            ) else {
+                continue;
+            };
+            claimed.insert(key.clone());
+
+            let needs = state.displays.get(&key).map(|disp| {
+                let live_outputs = disp.hermes.lock().unwrap().caps.output_count;
+                display_needs_hot_restart(&disp.config, live_outputs, disp.passthrough, new_disp)
+            });
+
+            if let Some(reasons) = needs {
+                if reasons.is_empty() {
+                    if let Some(disp) = state.displays.get_mut(&key) {
+                        disp.config.default_layout = new_disp.default_layout.clone();
+                        disp.config.layout_order = new_disp.layout_order.clone();
+                        disp.config.layouts = new_disp.layouts.clone();
+                        disp.config.virtual_driver.max_outputs =
+                            new_disp.virtual_driver.max_outputs;
+                        updated += 1;
+                    }
+                } else if let Some(old_rt) = state.displays.remove(&key) {
+                    if let Some(gpu) = state.gpus.get(&old_rt.phys_info.card_path).cloned() {
+                        let mut pinned = new_disp.clone();
+                        pinned.card = old_rt.phys_info.card_path.clone();
+                        pinned.connector = old_rt.phys_info.connector_name.clone();
+                        let initial_layout = if pinned.passthrough {
+                            "fullscreen".to_string()
+                        } else if pinned.layouts.contains_key(&old_rt.active_layout) {
+                            old_rt.active_layout.clone()
+                        } else {
+                            pinned.default_layout.clone()
+                        };
+                        pending_restarts.push(PendingRestart {
+                            key,
+                            runtime: old_rt,
+                            gpu,
+                            cfg_idx: idx,
+                            new_disp: pinned,
+                            initial_layout,
+                            reasons,
+                        });
+                    } else {
+                        // Unexpected: GPU missing from map; restore runtime and warn.
+                        restart_notes.push(format!("{key}:{}", reasons.join("+")));
+                        state.displays.insert(key, old_rt);
+                    }
+                }
+            }
+        }
+        state.config = new_cfg;
+    }
+
+    // Hot-restart affected displays outside the daemon mutex so untouched displays and IPC stay responsive.
+    let mut restarted = 0usize;
+    let mut restart_errors = Vec::new();
+    for item in pending_restarts {
+        info!(
+            display = %item.key,
+            reasons = %item.reasons.join(","),
+            "hot-restarting display runtime for updated configuration"
+        );
+        item.runtime.stop();
+        let is_pt = item.new_disp.passthrough;
+        match spawn_display_runtime(
+            item.key.clone(),
+            item.new_disp,
+            item.cfg_idx,
+            item.gpu,
+            &item.initial_layout,
+            is_pt,
+            Arc::clone(running),
+        ) {
+            Ok(new_rt) => {
+                if let Ok(mut state) = shared.lock() {
+                    if !state.display_order.contains(&item.key) {
+                        state.display_order.push(item.key.clone());
+                    }
+                    state.displays.insert(item.key, new_rt);
+                }
+                restarted += 1;
+            }
+            Err(err) => {
+                warn!(
+                    display = %item.key,
+                    "hot-restart failed during reload (hotplug will retry): {err:#}"
+                );
+                if let Ok(mut state) = shared.lock() {
+                    state.display_order.retain(|k| k != &item.key);
+                }
+                restart_errors.push(format!("{}: {err:#}", item.key));
+            }
+        }
+    }
+
+    // Trigger hotplug reconciliation for any newly configured GPUs/connectors.
+    reconcile_hotplug(shared, running);
+
+    if !restart_errors.is_empty() {
+        return IpcResponse::Error {
+            message: format!(
+                "reloaded {}, updated {updated}, restarted {restarted}, but failed hot-restarting: {}",
+                config_path.display(),
+                restart_errors.join("; ")
+            ),
+        };
+    }
+
+    let mut summary = format!(
+        "reloaded {} ({updated} updated, {restarted} hot-restarted)",
+        config_path.display()
+    );
+    if !restart_notes.is_empty() {
+        let note = restart_notes.join(", ");
+        warn!("config reloaded; daemon restart required for: {note}");
+        summary.push_str(&format!("; restart required for: {note}"));
+    }
+    IpcResponse::Ok { message: summary }
+}
+
 fn handle_ipc_request(
     req: IpcRequest,
     shared: &Arc<Mutex<DaemonState>>,
     running: &Arc<AtomicBool>,
 ) -> IpcResponse {
+    if matches!(req, IpcRequest::ReloadConfig) {
+        return handle_reload_config(shared, running);
+    }
     let Ok(mut state) = shared.lock() else {
         return IpcResponse::Error {
             message: "internal lock poisoned".to_string(),
@@ -1266,76 +1544,7 @@ fn handle_ipc_request(
                 },
             }
         }
-        IpcRequest::ReloadConfig => match VmonConfig::from_file(&state.config_path) {
-            Ok(new_cfg) => {
-                let mut restart_notes = Vec::new();
-                if new_cfg.socket_path != state.config.socket_path {
-                    restart_notes.push("socket_path".to_string());
-                }
-                let mut updated = 0usize;
-                for (idx, new_disp) in new_cfg.displays.iter().enumerate() {
-                    let target_key = state.displays.iter().find_map(|(k, d)| {
-                        let card_match = new_disp.card == "auto"
-                            || canonical_card_path(&new_disp.card) == d.phys_info.card_path
-                            || card_basename(&new_disp.card)
-                                == card_basename(&d.phys_info.card_path);
-                        let conn_match = new_disp.connector == "auto"
-                            || new_disp.connector == d.phys_info.connector_name;
-                        if k == &new_disp.effective_id(idx) || (card_match && conn_match) {
-                            Some(k.clone())
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(key) = target_key {
-                        if let Some(disp) = state.displays.get_mut(&key) {
-                            let live_outputs = disp.hermes.lock().unwrap().caps.output_count;
-                            if new_disp.virtual_driver.max_outputs > live_outputs {
-                                restart_notes.push(format!(
-                                    "{key}:max_outputs({}>{live_outputs})",
-                                    new_disp.virtual_driver.max_outputs
-                                ));
-                            } else {
-                                if new_disp.virtual_driver.hdr_enable
-                                    != disp.config.virtual_driver.hdr_enable
-                                {
-                                    restart_notes.push(format!("{key}:hdr_enable"));
-                                }
-                                disp.config.default_layout = new_disp.default_layout.clone();
-                                disp.config.layout_order = new_disp.layout_order.clone();
-                                disp.config.layouts = new_disp.layouts.clone();
-                                disp.config.passthrough = new_disp.passthrough;
-                                disp.passthrough = new_disp.passthrough;
-                                disp.config.virtual_driver.max_outputs =
-                                    new_disp.virtual_driver.max_outputs;
-                                updated += 1;
-                            }
-                        }
-                    }
-                }
-                state.config = new_cfg;
-                if restart_notes.is_empty() {
-                    IpcResponse::Ok {
-                        message: format!(
-                            "reloaded {} ({updated} active display(s) updated)",
-                            state.config_path.display()
-                        ),
-                    }
-                } else {
-                    let note = restart_notes.join(", ");
-                    warn!("config reloaded; restart required for: {note}");
-                    IpcResponse::Ok {
-                        message: format!(
-                            "reloaded {} ({updated} display(s) updated; restart required for: {note})",
-                            state.config_path.display()
-                        ),
-                    }
-                }
-            }
-            Err(err) => IpcResponse::Error {
-                message: format!("failed to reload config: {err}"),
-            },
-        },
+        IpcRequest::ReloadConfig => unreachable!("handled above before locking DaemonState"),
         IpcRequest::Shutdown => {
             running.store(false, Ordering::SeqCst);
             IpcResponse::Ok {
@@ -1382,5 +1591,42 @@ mod tests {
         let resp = handle_ipc_request(IpcRequest::Shutdown, &shared, &running);
         assert!(matches!(resp, IpcResponse::Ok { .. }));
         assert!(!running.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn display_needs_hot_restart_detects_hardware_and_passthrough_changes() {
+        let old_cfg = DisplayConfig::passthrough_for("/dev/dri/card1", "DP-1");
+        let mut new_cfg = old_cfg.clone();
+        // Layout-only change needs no hot-restart.
+        new_cfg.default_layout = "fullscreen".to_string();
+        assert!(display_needs_hot_restart(&old_cfg, 1, true, &new_cfg).is_empty());
+
+        // Toggling passthrough -> split and raising max_outputs from 1 -> 4 triggers hot-restart.
+        new_cfg.passthrough = false;
+        new_cfg.virtual_driver.max_outputs = 4;
+        new_cfg.virtual_driver.hdr_enable = false;
+        let reasons = display_needs_hot_restart(&old_cfg, 1, true, &new_cfg);
+        assert!(reasons.contains(&"max_outputs"));
+        assert!(reasons.contains(&"hdr_enable"));
+        assert!(reasons.contains(&"passthrough"));
+    }
+
+    #[test]
+    fn match_reload_display_key_is_deterministic_and_avoids_double_matching() {
+        let order = vec!["card1:DP-1".to_string(), "card0:eDP-1".to_string()];
+        let meta = vec![
+            ("card1:DP-1".to_string(), "/dev/dri/card1".to_string(), "DP-1".to_string()),
+            ("card0:eDP-1".to_string(), "/dev/dri/card0".to_string(), "eDP-1".to_string()),
+        ];
+        let mut claimed = HashSet::new();
+        let mut auto_disp = DisplayConfig::passthrough_for("auto", "auto");
+        auto_disp.id = Some("primary".to_string());
+        let first = match_reload_display_key(&order, &meta, &auto_disp, 0, &claimed).unwrap();
+        assert_eq!(first, "card1:DP-1");
+        claimed.insert(first);
+
+        let second_disp = DisplayConfig::passthrough_for("/dev/dri/card0", "eDP-1");
+        let second = match_reload_display_key(&order, &meta, &second_disp, 1, &claimed).unwrap();
+        assert_eq!(second, "card0:eDP-1");
     }
 }
