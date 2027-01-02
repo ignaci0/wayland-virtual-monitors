@@ -80,20 +80,27 @@ install-services:
 	sed -i 's|/usr/local/libexec/vmon-fallback.sh|$(PREFIX)/libexec/vmon-fallback.sh|g' "$(DESTDIR)$(SYSTEMD_UNITDIR)/vmon-fallback.service"
 	$(INSTALL) -Dm644 packaging/99-vmon-seat.rules "$(DESTDIR)$(UDEV_RULESDIR)/99-vmon-seat.rules"
 	@if [ -z "$(DESTDIR)" ]; then \
-		DETECTED_CARD=""; \
+		DETECTED_CARDS=""; \
 		for d in /sys/class/drm/card[0-9]*; do \
 			case "$$(basename "$$d")" in *-*) continue;; esac; \
 			if readlink -f "$$d/device/driver" 2>/dev/null | grep -q hermes; then continue; fi; \
 			for st in "$$d"/card*-*/status; do \
 				case "$$st" in *-Writeback-*) continue;; esac; \
 				if [ -f "$$st" ] && [ "$$(cat "$$st")" = "connected" ]; then \
-					DETECTED_CARD="$$(basename "$$d")"; break 2; \
+					DETECTED_CARDS="$$DETECTED_CARDS $$(basename "$$d")"; break; \
 				fi; \
 			done; \
 		done; \
-		if [ -n "$$DETECTED_CARD" ]; then \
-			echo "Configuring udev seat rule for detected physical card: $$DETECTED_CARD"; \
-			sed -i "s|KERNEL==\"card[0-9]*\"|KERNEL==\"$$DETECTED_CARD\"|g" "$(UDEV_RULESDIR)/99-vmon-seat.rules"; \
+		DETECTED_CARDS="$${DETECTED_CARDS# }"; \
+		if [ -n "$$DETECTED_CARDS" ]; then \
+			echo "Configuring udev seat rule for detected physical card(s): $$DETECTED_CARDS"; \
+			tmp_rule="$$(mktemp)"; \
+			grep -E '^(#|$$)' packaging/99-vmon-seat.rules > "$$tmp_rule"; \
+			for c in $$DETECTED_CARDS; do \
+				printf 'SUBSYSTEM=="drm", KERNEL=="%s", ENV{DEVTYPE}=="drm_minor", TAG-="seat", TAG-="master-of-seat", ENV{ID_SEAT}="vmon-physical"\n' "$$c" >> "$$tmp_rule"; \
+			done; \
+			$(INSTALL) -Dm644 "$$tmp_rule" "$(UDEV_RULESDIR)/99-vmon-seat.rules"; \
+			rm -f "$$tmp_rule"; \
 		else \
 			echo "WARNING: could not auto-detect physical card; check $(UDEV_RULESDIR)/99-vmon-seat.rules" >&2; \
 		fi; \
@@ -123,16 +130,19 @@ uninstall-dkms:
 
 uninstall-services:
 	@if [ -z "$(DESTDIR)" ]; then \
-		systemctl disable --now vmon-presenter.service 2>/dev/null || true; \
+		systemctl disable vmon-presenter.service 2>/dev/null || true; \
+		rm -f /run/udev/rules.d/99-vmon-seat.rules; \
 	fi
 	rm -f "$(DESTDIR)$(PREFIX)/libexec/vmon-fallback.sh"
 	rm -f "$(DESTDIR)$(SYSTEMD_UNITDIR)/vmon-presenter.service"
 	rm -f "$(DESTDIR)$(SYSTEMD_UNITDIR)/vmon-fallback.service"
 	rm -f "$(DESTDIR)$(UDEV_RULESDIR)/99-vmon-seat.rules"
+	rm -f "$(DESTDIR)$(UDEV_RULESDIR)/99-vmon-seat.rules.disabled"
 	@if [ -z "$(DESTDIR)" ]; then \
 		systemctl daemon-reload || true; \
 		udevadm control --reload-rules || true; \
 		udevadm trigger --subsystem-match=drm || true; \
+		echo "Removed permanent services and udev rules (reboot if vmon-presenter is currently driving this session)."; \
 	fi
 
 uninstall: uninstall-services

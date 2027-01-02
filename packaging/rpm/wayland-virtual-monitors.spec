@@ -97,6 +97,12 @@ install -Dm644 packaging/99-vmon-seat.rules %{buildroot}%{_datadir}/%{name}/99-v
 
 %postun
 %systemd_postun vmon-presenter.service
+if [ "$1" -eq 0 ]; then
+    rm -f /etc/udev/rules.d/99-vmon-seat.rules \
+          /etc/udev/rules.d/99-vmon-seat.rules.disabled \
+          /run/udev/rules.d/99-vmon-seat.rules
+    /usr/bin/udevadm control --reload-rules >/dev/null 2>&1 || :
+fi
 
 %files
 %license LICENSE

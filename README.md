@@ -135,4 +135,6 @@ sudo vmonctl system install --enable
 
 ## Backlog
 
+- [ ] **Hot-removed DRM card eviction (eGPU):** Detect `ENODEV` / `POLLERR` / `POLLHUP` in `vmon-presenter` presenter threads and DRM uevents so removing a Thunderbolt/external GPU cleanly tears down its virtual outputs without error-looping.
+- [ ] **Async IPC in `vmon-gui`:** Move remaining synchronous `VmonClient` socket calls (`refresh_from_daemon`, `Apply`, `Save`/`Delete` reload) off the GTK4 main loop so a slow or hung daemon cannot stall UI responsiveness.
 - [ ] **Optional Hermes-KMS enhancements for passthrough parity:** Add VRR/Adaptive Sync (`VRR_ENABLED` / `vrr_capable`), real physical EDID HDR metadata/luminance passthrough, and `GAMMA_LUT` / `DEGAMMA_LUT` / `CTM` forwarding (Night Light / ICC profiles).

@@ -44,30 +44,34 @@ case "$cmd" in
         mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
 
         echo "[2/5] Installing RAM-only udev rule ($RAM_RULE)..."
-        DETECTED_CARD=""
+        DETECTED_CARDS=()
         for d in /sys/class/drm/card[0-9]*; do
             case "$(basename "$d")" in *-*) continue;; esac
             if readlink -f "$d/device/driver" 2>/dev/null | grep -q hermes; then continue; fi
             for st in "$d"/card*-*/status; do
                 case "$st" in *-Writeback-*) continue;; esac
                 if [[ -f "$st" && "$(cat "$st")" == "connected" ]]; then
-                    DETECTED_CARD="$(basename "$d")"
-                    break 2
+                    DETECTED_CARDS+=("$(basename "$d")")
+                    break
                 fi
             done
         done
-        if [[ -z "$DETECTED_CARD" ]]; then
+        if [[ ${#DETECTED_CARDS[@]} -eq 0 ]]; then
             echo "ERROR: could not auto-detect physical DRM card under /sys/class/drm" >&2
             exit 1
         fi
         mkdir -p /run/udev/rules.d
-        sed "s|KERNEL==\"card[0-9]*\"|KERNEL==\"$DETECTED_CARD\"|g" \
-            "$REPO_DIR/packaging/99-vmon-seat.rules" > "$RAM_RULE"
+        {
+            grep -E '^(#|$)' "$REPO_DIR/packaging/99-vmon-seat.rules"
+            for card in "${DETECTED_CARDS[@]}"; do
+                printf 'SUBSYSTEM=="drm", KERNEL=="%s", ENV{DEVTYPE}=="drm_minor", TAG-="seat", TAG-="master-of-seat", ENV{ID_SEAT}="vmon-physical"\n' "$card"
+            done
+        } > "$RAM_RULE"
         udevadm control --reload-rules
         udevadm trigger --subsystem-match=drm
         udevadm settle
 
-        echo "[3/5] Stopping display-manager to release DRM master on /dev/dri/$DETECTED_CARD..."
+        echo "[3/5] Stopping display-manager to release DRM master on ${DETECTED_CARDS[*]}..."
         systemctl stop display-manager || true
         # Stop any active kmscon consoles holding the physical card
         systemctl stop 'kmsconvt@*.service' || true
@@ -86,15 +90,20 @@ case "$cmd" in
             ON_FAILURE_ARGS=(-p OnFailure=vmon-fallback.service)
         fi
         systemd-run --unit="$UNIT" --description="vmon-presenter RAM test" \
+            -p Type=notify \
+            -p TimeoutStartSec=20 \
             -p Restart=on-failure \
             -p RestartSec=1 \
             "${ON_FAILURE_ARGS[@]}" \
             "$PRESENTER" --config "$CONFIG"
 
         UNIT_ACTIVE=0
-        for _ in $(seq 1 50); do
+        for _ in $(seq 1 100); do
             if systemctl is-active --quiet "$UNIT"; then
                 UNIT_ACTIVE=1
+                break
+            fi
+            if systemctl is-failed --quiet "$UNIT"; then
                 break
             fi
             sleep 0.2
@@ -103,9 +112,17 @@ case "$cmd" in
         if [[ "$UNIT_ACTIVE" -ne 1 ]]; then
             echo "ERROR: $UNIT failed to start! Rolling back automatically..." >&2
             journalctl -u "$UNIT" -n 30 --no-pager >&2 || true
+            systemctl stop "$UNIT" 2>/dev/null || true
+            for _ in $(seq 1 50); do
+                if ! systemctl is-active --quiet "$UNIT"; then
+                    break
+                fi
+                sleep 0.2
+            done
             rm -f "$RAM_RULE"
             udevadm control --reload-rules
             udevadm trigger --subsystem-match=drm
+            udevadm settle
             systemctl start display-manager
             exit 1
         fi
@@ -120,6 +137,12 @@ case "$cmd" in
         echo "Stopping $UNIT and restoring native physical display..."
         systemctl stop display-manager || true
         systemctl stop "$UNIT" 2>/dev/null || true
+        for _ in $(seq 1 50); do
+            if ! systemctl is-active --quiet "$UNIT"; then
+                break
+            fi
+            sleep 0.2
+        done
         rm -f "$RAM_RULE"
         udevadm control --reload-rules
         udevadm trigger --subsystem-match=drm

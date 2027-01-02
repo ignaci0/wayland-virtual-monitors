@@ -44,16 +44,54 @@ jobs:
 
       - name: Validate manpages
         run: |
-          for m in docs/man/*; do
-            groff -man -Tutf8 -ww "$m" >/dev/null
+          for m in docs/man/*.[158]; do
+            out="$(groff -man -Tutf8 -ww "$m" 2>&1 >/dev/null)"
+            if [ -n "$out" ]; then
+              echo "groff warnings in $m:" >&2
+              echo "$out" >&2
+              exit 1
+            fi
           done
 
       - name: Validate systemd units
         run: |
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
-          cp packaging/vmon-presenter.service packaging/vmon-fallback.service "$tmp/"
-          systemd-analyze verify --man=no "$tmp/vmon-presenter.service" "$tmp/vmon-fallback.service" || true
+          mkdir -p "$tmp/bin"
+          for stub in vmon-presenter vmon-fallback.sh modprobe plymouth; do
+            printf '#!/bin/sh\nexit 0\n' > "$tmp/bin/$stub"
+            chmod 755 "$tmp/bin/$stub"
+          done
+          sed \
+            -e "s|/usr/local/bin/vmon-presenter|$tmp/bin/vmon-presenter|g" \
+            -e "s|/usr/sbin/modprobe|$tmp/bin/modprobe|g" \
+            -e "s|/usr/bin/plymouth|$tmp/bin/plymouth|g" \
+            packaging/vmon-presenter.service > "$tmp/vmon-presenter.service"
+          sed \
+            -e "s|/usr/local/libexec/vmon-fallback.sh|$tmp/bin/vmon-fallback.sh|g" \
+            packaging/vmon-fallback.service > "$tmp/vmon-fallback.service"
+          systemd-analyze verify --man=no "$tmp/vmon-presenter.service" "$tmp/vmon-fallback.service"
+
+  msrv:
+    name: MSRV (Rust 1.85)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libdrm-dev \
+            libgbm-dev \
+            libegl-dev \
+            libgtk-4-dev
+
+      - uses: dtolnay/rust-toolchain@1.85
+
+      - name: Test on MSRV
+        run: cargo test --workspace --locked
 
   fedora-rpm:
     name: Fedora RPM build
