@@ -540,6 +540,18 @@ fn spawn_capture_worker(
                                             cursor.modifier = prev.modifier;
                                             cursor.pitch = prev.pitch;
                                             cursor.offset = prev.offset;
+                                            if cursor.crtc_w == 0 {
+                                                cursor.crtc_w = prev.crtc_w;
+                                            }
+                                            if cursor.crtc_h == 0 {
+                                                cursor.crtc_h = prev.crtc_h;
+                                            }
+                                            if cursor.src_w == 0 {
+                                                cursor.src_w = prev.src_w;
+                                            }
+                                            if cursor.src_h == 0 {
+                                                cursor.src_h = prev.src_h;
+                                            }
                                         }
                                     }
                                 }
@@ -579,19 +591,28 @@ fn acquire_frame(fd: i32) -> Option<CapturedFrame> {
         }
 
         let f = req.frame;
+        // Take ownership of all kernel-installed fds immediately so early returns never leak fds.
+        let mut owned_plane_fds: Vec<OwnedFd> = Vec::new();
+        for &raw_fd in &f.dma_buf_fd {
+            if raw_fd >= 0 {
+                owned_plane_fds.push(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+            }
+        }
+        let owned_sync_fd = if f.sync_file_fd >= 0 {
+            Some(unsafe { OwnedFd::from_raw_fd(f.sync_file_fd) })
+        } else {
+            None
+        };
+
         if (f.flags & HERMES_KMS_FRAME_DMABUF_VALID) == 0 || f.plane_count == 0 {
             return None;
         }
 
-        let mut dma_buf_fds = Vec::new();
-        for i in 0..(f.plane_count.min(4) as usize) {
-            if f.dma_buf_fd[i] >= 0 {
-                dma_buf_fds.push(unsafe { OwnedFd::from_raw_fd(f.dma_buf_fd[i]) });
-            }
-        }
-        let sync_file_fd = if (f.flags & HERMES_KMS_FRAME_SYNC_FILE_VALID) != 0 && f.sync_file_fd >= 0
-        {
-            Some(unsafe { OwnedFd::from_raw_fd(f.sync_file_fd) })
+        let plane_limit = f.plane_count.min(4) as usize;
+        owned_plane_fds.truncate(plane_limit);
+        let dma_buf_fds = owned_plane_fds;
+        let sync_file_fd = if (f.flags & HERMES_KMS_FRAME_SYNC_FILE_VALID) != 0 {
+            owned_sync_fd
         } else {
             None
         };
@@ -632,18 +653,28 @@ fn acquire_cursor(fd: i32) -> Option<CapturedCursor> {
     }
 
     let visible = (req.flags & HERMES_KMS_CURSOR_VISIBLE) != 0;
-    let dma_buf_fd = if (req.flags & HERMES_KMS_CURSOR_DMABUF_VALID) != 0 && req.dma_buf_fd[0] >= 0
-    {
-        Some(unsafe { OwnedFd::from_raw_fd(req.dma_buf_fd[0]) })
+    // Wrap any returned fds immediately so unexpected flag combinations never leak them.
+    let mut owned_cursor_fds: Vec<OwnedFd> = Vec::new();
+    for &raw_fd in &req.dma_buf_fd {
+        if raw_fd >= 0 {
+            owned_cursor_fds.push(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+        }
+    }
+    let owned_sync_fd = if req.sync_file_fd >= 0 {
+        Some(unsafe { OwnedFd::from_raw_fd(req.sync_file_fd) })
     } else {
         None
     };
-    let sync_file_fd =
-        if (req.flags & HERMES_KMS_CURSOR_SYNC_FILE_VALID) != 0 && req.sync_file_fd >= 0 {
-            Some(unsafe { OwnedFd::from_raw_fd(req.sync_file_fd) })
-        } else {
-            None
-        };
+    let dma_buf_fd = if (req.flags & HERMES_KMS_CURSOR_DMABUF_VALID) != 0 {
+        owned_cursor_fds.into_iter().next()
+    } else {
+        None
+    };
+    let sync_file_fd = if (req.flags & HERMES_KMS_CURSOR_SYNC_FILE_VALID) != 0 {
+        owned_sync_fd
+    } else {
+        None
+    };
 
     Some(CapturedCursor {
         sequence: req.sequence,
@@ -806,9 +837,10 @@ fn ensure_hermes_device(
             if cfg.hdr_enable { "1\n" } else { "0\n" },
         )
         .context("write configfs hdr_enable")?;
-        if cfg.hdr_enable {
-            let _ = fs::write(group_dir.join("color_depth"), "10\n");
-        }
+        let _ = fs::write(
+            group_dir.join("color_depth"),
+            if cfg.hdr_enable { "10\n" } else { "8\n" },
+        );
         fs::write(group_dir.join("initial_enabled"), "0\n")
             .context("write configfs initial_enabled")?;
         fs::write(group_dir.join("enabled"), "1\n").context("enable Hermes-KMS configfs card")?;
