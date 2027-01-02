@@ -490,7 +490,7 @@ fn spawn_capture_worker(
                         last_frame_seq = frame.sequence;
                         frame_count.fetch_add(1, Ordering::Relaxed);
                         if let Ok(mut guard) = state.lock() {
-                            let changed = guard.latest_frame.as_ref().map_or(true, |prev| {
+                            let changed = guard.latest_frame.as_ref().is_none_or(|prev| {
                                 prev.format != frame.format
                                     || prev.modifier != frame.modifier
                                     || prev.width != frame.width
@@ -645,8 +645,10 @@ fn acquire_frame(fd: i32) -> Option<CapturedFrame> {
 }
 
 fn acquire_cursor(fd: i32) -> Option<CapturedCursor> {
-    let mut req = DrmHermesKmsAcquireCursor::default();
-    req.flags = HERMES_KMS_CURSOR_REQUEST_DMABUF | HERMES_KMS_CURSOR_REQUEST_SYNC_FILE;
+    let mut req = DrmHermesKmsAcquireCursor {
+        flags: HERMES_KMS_CURSOR_REQUEST_DMABUF | HERMES_KMS_CURSOR_REQUEST_SYNC_FILE,
+        ..Default::default()
+    };
     let rc = unsafe { libc::ioctl(fd, DRM_IOCTL_HERMES_KMS_ACQUIRE_CURSOR, &mut req) };
     if rc < 0 {
         return None;

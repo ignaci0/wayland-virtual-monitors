@@ -629,10 +629,10 @@ impl GlesCompositor {
         }
 
         gl_use_program(program);
-        let pos_attr = gl_get_attrib(program, b"a_pos\0".as_ptr() as *const c_char) as GLuint;
-        let uv_attr = gl_get_attrib(program, b"a_uv\0".as_ptr() as *const c_char) as GLuint;
-        let tex_uni = gl_get_uniform(program, b"u_tex\0".as_ptr() as *const c_char);
-        let mode_uni = gl_get_uniform(program, b"u_mode\0".as_ptr() as *const c_char);
+        let pos_attr = gl_get_attrib(program, c"a_pos".as_ptr()) as GLuint;
+        let uv_attr = gl_get_attrib(program, c"a_uv".as_ptr()) as GLuint;
+        let tex_uni = gl_get_uniform(program, c"u_tex".as_ptr());
+        let mode_uni = gl_get_uniform(program, c"u_mode".as_ptr());
         gl_uniform1i(tex_uni, 0);
         gl_uniform1i(mode_uni, 0);
 

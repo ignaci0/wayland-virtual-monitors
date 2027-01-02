@@ -567,8 +567,8 @@ impl PhysicalOutput {
                 if self.physical_is_hdr && self.active_hdr_metadata == Some(metadata) {
                     return;
                 }
-                let cs = if colorspace == HERMES_KMS_COLORSPACE_BT2020_RGB {
-                    HERMES_KMS_COLORSPACE_BT2020_RGB as u64
+                let cs = if colorspace != 0 {
+                    colorspace as u64
                 } else {
                     HERMES_KMS_COLORSPACE_BT2020_RGB as u64
                 };
