@@ -175,7 +175,7 @@ pub fn show_last_gpu_dialog(
     on_open_system: impl Fn() + 'static,
 ) {
     let dialog = gtk4::Window::builder()
-        .title(&format!("{card_name} is the only managed GPU"))
+        .title(format!("{card_name} is the only managed GPU"))
         .transient_for(parent)
         .modal(true)
         .resizable(false)

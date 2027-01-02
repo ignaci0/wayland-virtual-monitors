@@ -768,7 +768,8 @@ pub fn build_ui(app: &Application) {
     };
 
     // Populate Display & Driver Settings controls cleanly
-    let populate_display_settings: Rc<dyn Fn(Option<&DisplaySettings>)> = {
+    type DisplaySettingsPopulator = Rc<dyn Fn(Option<&DisplaySettings>)>;
+    let populate_display_settings: DisplaySettingsPopulator = {
         let updating_inputs = Rc::clone(&updating_inputs);
         let settings_layout_names = Rc::clone(&settings_layout_names);
         let dropdown_default_layout = dropdown_default_layout.clone();
@@ -841,7 +842,8 @@ pub fn build_ui(app: &Application) {
     };
 
     // Full UI sync helper (reads cached SystemProbeSnapshot; never blocks the GTK main loop!)
-    let sync_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    type UiSyncSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+    let sync_slot: UiSyncSlot = Rc::new(RefCell::new(None));
     let sync_ui: Rc<dyn Fn()> = {
         let state = Rc::clone(&state);
         let sync_slot_inner = Rc::clone(&sync_slot);

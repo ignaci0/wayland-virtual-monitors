@@ -81,6 +81,8 @@ impl SystemProbeSnapshot {
     }
 }
 
+pub type DaemonDisplayLayouts = (String, BTreeMap<String, LayoutProfile>, Vec<String>);
+
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub client: VmonClient,
@@ -91,7 +93,7 @@ pub struct AppState {
     pub system_probe: Option<SystemProbeSnapshot>,
     pub cached_config: Option<VmonConfig>,
     /// Per-display `(active_layout, daemon_layouts_map, ordered_names)` fetched from the daemon.
-    pub all_daemon_layouts: BTreeMap<String, (String, BTreeMap<String, LayoutProfile>, Vec<String>)>,
+    pub all_daemon_layouts: BTreeMap<String, DaemonDisplayLayouts>,
     pub phys_width: u32,
     pub phys_height: u32,
     pub phys_refresh_hz: u32,
