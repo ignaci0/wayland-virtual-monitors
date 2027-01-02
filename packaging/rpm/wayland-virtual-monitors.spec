@@ -1,5 +1,5 @@
 Name:           wayland-virtual-monitors
-Version:        0.4.0
+Version:        0.5.0
 Release:        1%{?dist}
 Summary:        DE/WM-agnostic Wayland virtual monitor splitting (Software PBP)
 
@@ -127,6 +127,21 @@ fi
 %{_mandir}/man1/vmon-gui.1*
 
 %changelog
+* Sat Jan 02 2027 Ignacio <ignacio@localhost> - 0.5.0-1
+- Add vmon-gui Display & Driver Settings editor (default_layout, physical mode,
+  max_outputs, 10-bit HDR10, auto_physical_mm, monitor_name, output_prefix, and
+  auto_passthrough_siblings), unsaved-edits guards across all discard paths,
+  pending-release GPU state, and user-config layout precedence over stale daemon.
+- Add vmonctl CLI parity subcommands (gpus, display mode/unmanage, save, delete),
+  unified multi-display lookup, disconnected status output, and active udev GPU
+  reporting.
+- Add sd_notify Type=notify readiness to vmon-presenter and harden RAM test
+  startup/rollback sequencing, live per-display ReloadConfig hot-restart,
+  hotplug topology locking, SO_PEERCRED group authorization, and card validation.
+- Fix PhysicalOutput EGL/GBM drop order, hermes fd leaks, cursor geometry reuse,
+  HDR-to-SDR color_depth reset, RPM %%postun udev cleanup, and add GitHub Actions
+  CI (clippy, tests, MSRV 1.85, strict manpage/unit checks, Fedora RPM builds).
+
 * Fri Jan 01 2027 Ignacio <ignacio@localhost> - 0.4.0-1
 - Add multi-physical-monitor support with per-connector [[displays]] layouts,
   auto-passthrough for unconfigured monitors, live DRM hotplug/unplug, and
