@@ -33,7 +33,7 @@ pub fn enumerate_physical_gpus() -> Vec<PhysicalGpuInfo> {
     enumerate_physical_gpus_in(Path::new("/sys/class/drm"), true)
 }
 
-fn enumerate_physical_gpus_in(drm_root: &Path, resolve_lspci: bool) -> Vec<PhysicalGpuInfo> {
+pub(crate) fn enumerate_physical_gpus_in(drm_root: &Path, resolve_lspci: bool) -> Vec<PhysicalGpuInfo> {
     let Ok(entries) = fs::read_dir(drm_root) else {
         return Vec::new();
     };

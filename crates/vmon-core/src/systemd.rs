@@ -143,8 +143,13 @@ pub fn render_udev_rules_for_cards(template: &str, card_names: &[String]) -> Str
 }
 
 /// Determine the deduplicated, sorted list of physical DRM card basenames (e.g. `["card1"]` or
-/// `["card0", "card1"]`) from config or sysfs. Skips `hermes-kms` virtual DRM cards.
+/// `["card0", "card1"]`) from config or sysfs. Skips `hermes-kms` virtual DRM cards and
+/// `Writeback-*` pseudo-connectors.
 pub fn detect_physical_card_names(config_path: Option<&Path>) -> Vec<String> {
+    detect_physical_card_names_in(config_path, Path::new("/sys/class/drm"))
+}
+
+fn detect_physical_card_names_in(config_path: Option<&Path>, drm_root: &Path) -> Vec<String> {
     let mut cards: Vec<String> = Vec::new();
     let mut needs_auto = false;
 
@@ -167,9 +172,11 @@ pub fn detect_physical_card_names(config_path: Option<&Path>) -> Vec<String> {
         needs_auto = true;
     }
 
-    if needs_auto && cards.is_empty() {
-        if let Some(auto_card) = find_first_connected_physical_card() {
-            cards.push(auto_card);
+    if needs_auto {
+        if let Some(auto_card) = find_first_connected_physical_card_in(drm_root) {
+            if !cards.iter().any(|existing| existing == &auto_card) {
+                cards.push(auto_card);
+            }
         }
     }
 
@@ -178,41 +185,11 @@ pub fn detect_physical_card_names(config_path: Option<&Path>) -> Vec<String> {
     cards
 }
 
-fn find_first_connected_physical_card() -> Option<String> {
-    for idx in 0..16 {
-        let name = format!("card{idx}");
-        let drm_dir = Path::new("/sys/class/drm").join(&name);
-        if !drm_dir.exists() {
-            continue;
-        }
-        // Skip hermes-kms virtual cards by checking driver/device name in sysfs.
-        let driver_link = drm_dir.join("device/driver");
-        if let Ok(target) = fs::read_link(&driver_link) {
-            if target
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|s| s.contains("hermes"))
-                .unwrap_or(false)
-            {
-                continue;
-            }
-        }
-        // Prefer the first non-virtual card with at least one connected connector.
-        if let Ok(entries) = fs::read_dir(&drm_dir) {
-            let prefix = format!("{name}-");
-            for entry in entries.flatten() {
-                let fname = entry.file_name();
-                if fname.to_string_lossy().starts_with(&prefix) {
-                    if let Ok(status) = fs::read_to_string(entry.path().join("status")) {
-                        if status.trim() == "connected" {
-                            return Some(name);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
+fn find_first_connected_physical_card_in(drm_root: &Path) -> Option<String> {
+    crate::drm_probe::enumerate_physical_gpus_in(drm_root, false)
+        .into_iter()
+        .find(|gpu| gpu.connectors.iter().any(|c| c.connected))
+        .map(|gpu| gpu.card_name)
 }
 
 fn is_usr_packaged_in(root: &Path) -> bool {
@@ -277,6 +254,7 @@ impl InstallationStatus {
         self.units_installed
             && self.udev_permanent
             && self.binaries_installed
+            && self.system_config_installed
             && self.hermes_module_installed
     }
 }
@@ -618,9 +596,13 @@ pub fn install_system_files(
 
     install_system_files_in(Path::new("/"), bin_source_dir, source_config)?;
 
-    let _ = Command::new("/usr/bin/udevadm")
+    let udev_status = Command::new("/usr/bin/udevadm")
         .args(["control", "--reload-rules"])
-        .status();
+        .status()
+        .context("run udevadm control --reload-rules")?;
+    if !udev_status.success() {
+        bail!("udevadm control --reload-rules exited with {udev_status}");
+    }
 
     // Install Hermes-KMS kernel module via DKMS if not already installed in /lib/modules
     let mut mod_installed = Command::new("/usr/sbin/modinfo")
@@ -661,9 +643,9 @@ pub fn install_system_files(
     }
 
     // Reload systemd via D-Bus and optionally enable on boot
-    let _ = reload_daemon();
+    reload_daemon().context("reload systemd manager after installing units")?;
     if enable_on_boot {
-        let _ = enable_unit(PROD_UNIT);
+        enable_unit(PROD_UNIT).context("enable vmon-presenter.service on boot")?;
     }
 
     if mod_installed {
@@ -831,6 +813,44 @@ pub fn sync_gdm_monitors_xml(source_xml: &Path) -> Result<String> {
     ))
 }
 
+/// Atomically write `content` to `target_path` with permissions `mode`.
+fn write_atomic_file_mode(target_path: &Path, content: &[u8], mode: u32) -> Result<()> {
+    let target_dir = target_path
+        .parent()
+        .context("target path has no parent directory")?;
+    fs::create_dir_all(target_dir)
+        .with_context(|| format!("create {}", target_dir.display()))?;
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp_path = target_dir.join(format!(".{file_name}.tmp.{}", std::process::id()));
+    let write_res = (|| -> Result<()> {
+        use std::io::Write;
+        let mut f = fs::File::create(&tmp_path)
+            .with_context(|| format!("create temp file {}", tmp_path.display()))?;
+        f.write_all(content)
+            .with_context(|| format!("write temp file {}", tmp_path.display()))?;
+        f.sync_all()
+            .with_context(|| format!("sync temp file {}", tmp_path.display()))?;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode))
+            .with_context(|| format!("chmod temp file {}", tmp_path.display()))?;
+        fs::rename(&tmp_path, target_path).with_context(|| {
+            format!(
+                "rename {} -> {}",
+                tmp_path.display(),
+                target_path.display()
+            )
+        })?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Atomically copy a validated TOML config file into `/etc/vmon/config.toml` (under `root`).
 fn sync_system_config_in(root: &Path, source_cfg: &Path) -> Result<PathBuf> {
     let meta = fs::metadata(source_cfg).with_context(|| {
@@ -854,37 +874,7 @@ fn sync_system_config_in(root: &Path, source_cfg: &Path) -> Result<PathBuf> {
     })?;
 
     let target_path = root_path(root, SYSTEM_CONFIG_PATH);
-    let target_dir = target_path
-        .parent()
-        .context("system config path has no parent directory")?;
-    fs::create_dir_all(target_dir)
-        .with_context(|| format!("create {}", target_dir.display()))?;
-
-    let tmp_path = target_dir.join(format!(".config.toml.tmp.{}", std::process::id()));
-    let write_res = (|| -> Result<()> {
-        use std::io::Write;
-        let mut f = fs::File::create(&tmp_path)
-            .with_context(|| format!("create temp file {}", tmp_path.display()))?;
-        f.write_all(content.as_bytes())
-            .with_context(|| format!("write temp file {}", tmp_path.display()))?;
-        f.sync_all()
-            .with_context(|| format!("sync temp file {}", tmp_path.display()))?;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644))
-            .with_context(|| format!("chmod temp file {}", tmp_path.display()))?;
-        fs::rename(&tmp_path, &target_path).with_context(|| {
-            format!(
-                "rename {} -> {}",
-                tmp_path.display(),
-                target_path.display()
-            )
-        })?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
+    write_atomic_file_mode(&target_path, content.as_bytes(), 0o644)?;
     Ok(target_path)
 }
 
@@ -910,13 +900,16 @@ pub fn sync_system_config(source_cfg: &Path) -> Result<String> {
         let cards = detect_physical_card_names(Some(&target));
         if !cards.is_empty() {
             let content = render_udev_rules_for_cards(&load_udev_rule_template(), &cards);
-            if fs::write(udev_path, content).is_ok() {
-                let _ = fs::set_permissions(udev_path, fs::Permissions::from_mode(0o644));
-                let _ = Command::new("/usr/bin/udevadm")
-                    .args(["control", "--reload-rules"])
-                    .status();
-                udev_note = format!(" Updated udev isolation rule for: {}.", cards.join(", "));
+            write_atomic_file_mode(udev_path, content.as_bytes(), 0o644)
+                .context("update permanent udev seat-isolation rule")?;
+            let status = Command::new("/usr/bin/udevadm")
+                .args(["control", "--reload-rules"])
+                .status()
+                .context("run udevadm control --reload-rules after udev update")?;
+            if !status.success() {
+                bail!("udevadm control --reload-rules exited with {status}");
             }
+            udev_note = format!(" Updated udev isolation rule for: {}.", cards.join(", "));
         }
     }
     Ok(format!(
@@ -945,14 +938,54 @@ pub fn uninstall_system_files() -> Result<String> {
         bail!("root privileges required to uninstall system files");
     }
 
-    let _ = disable_unit(PROD_UNIT);
+    let mut first_err: Option<anyhow::Error> = None;
+    let mut record = |res: Result<()>| {
+        if let Err(err) = res {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+        }
+    };
+
+    if Path::new(PRESENTER_UNIT_PATH).exists() || Path::new(SYSTEM_PRESENTER_UNIT_PATH).exists() {
+        record(disable_unit(PROD_UNIT).map(|_| ()).context("disable vmon-presenter.service"));
+    }
     uninstall_system_files_in(Path::new("/"));
+    record(
+        Command::new("/usr/bin/udevadm")
+            .args(["control", "--reload-rules"])
+            .status()
+            .context("run udevadm control --reload-rules")
+            .and_then(|s| {
+                if s.success() {
+                    Ok(())
+                } else {
+                    bail!("udevadm control --reload-rules exited with {s}")
+                }
+            }),
+    );
+    record(reload_daemon().map(|_| ()).context("reload systemd manager"));
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Ok("Disabled permanent boot mode, removed udev seat rule, and reloaded systemd."
+        .to_string())
+}
+
+fn rollback_ram_test(restart_dm: bool) -> Result<()> {
+    let _ = fs::remove_file(RAM_UDEV_RULE_PATH);
     let _ = Command::new("/usr/bin/udevadm")
         .args(["control", "--reload-rules"])
         .status();
-    let _ = reload_daemon();
-    Ok("Disabled permanent boot mode, removed udev seat rule, and reloaded systemd."
-        .to_string())
+    let _ = Command::new("/usr/bin/udevadm")
+        .args(["trigger", "--subsystem-match=drm"])
+        .status();
+    let _ = Command::new("/usr/bin/udevadm").arg("settle").status();
+    if restart_dm {
+        control_unit("display-manager.service", "start")
+            .context("restart display-manager.service during rollback")?;
+    }
+    Ok(())
 }
 
 /// Start RAM-only (non-persistent) test mode.
@@ -1026,34 +1059,60 @@ pub fn start_ram_test(bin_source_dir: &Path, config_path: &Path) -> Result<Strin
         udev_content = render_udev_rules_for_cards(&udev_content, &cards);
     }
     fs::write(RAM_UDEV_RULE_PATH, udev_content).context("write RAM udev rule")?;
-    let reload_status = Command::new("/usr/bin/udevadm")
+    let reload_res = Command::new("/usr/bin/udevadm")
         .args(["control", "--reload-rules"])
         .status()
-        .context("run udevadm control --reload-rules")?;
-    if !reload_status.success() {
-        bail!("udevadm control --reload-rules failed with status {reload_status}");
+        .context("run udevadm control --reload-rules")
+        .and_then(|s| {
+            if s.success() {
+                Ok(())
+            } else {
+                bail!("udevadm control --reload-rules failed with status {s}")
+            }
+        });
+    if let Err(err) = reload_res {
+        let _ = rollback_ram_test(false);
+        return Err(err);
     }
-    let trigger_status = Command::new("/usr/bin/udevadm")
+    let trigger_res = Command::new("/usr/bin/udevadm")
         .args(["trigger", "--subsystem-match=drm"])
         .status()
-        .context("run udevadm trigger")?;
-    if !trigger_status.success() {
-        bail!("udevadm trigger --subsystem-match=drm failed with status {trigger_status}");
+        .context("run udevadm trigger")
+        .and_then(|s| {
+            if s.success() {
+                Ok(())
+            } else {
+                bail!("udevadm trigger --subsystem-match=drm failed with status {s}")
+            }
+        });
+    if let Err(err) = trigger_res {
+        let _ = rollback_ram_test(false);
+        return Err(err);
     }
     let _ = Command::new("/usr/bin/udevadm").arg("settle").status();
 
     // 3. Stop display-manager & kmscon consoles to release DRM master on physical card.
-    control_unit("display-manager.service", "stop")
-        .context("stop display-manager.service before starting RAM test")?;
+    if let Err(err) = control_unit("display-manager.service", "stop")
+        .context("stop display-manager.service before starting RAM test")
+    {
+        let _ = rollback_ram_test(false);
+        return Err(err);
+    }
     let _ = Command::new("/usr/bin/systemctl")
         .args(["stop", "kmsconvt@*.service"])
         .status();
-    wait_for_unit_state(
+    if let Err(err) = wait_for_unit_state(
         "display-manager.service",
         &["inactive", "failed"],
         Duration::from_secs(10),
     )
-    .context("waiting for display-manager.service to stop")?;
+    .context("waiting for display-manager.service to stop")
+    {
+        if let Err(rb_err) = rollback_ram_test(true) {
+            bail!("{err:#}; rollback also failed: {rb_err:#}");
+        }
+        return Err(err);
+    }
 
     // 4. Start transient vmon-presenter-test.service
     let _ = control_unit(TEST_UNIT, "stop");
@@ -1068,12 +1127,21 @@ pub fn start_ram_test(bin_source_dir: &Path, config_path: &Path) -> Result<Strin
     if Path::new(FALLBACK_UNIT_PATH).exists() || Path::new(SYSTEM_FALLBACK_UNIT_PATH).exists() {
         run_cmd.args(["-p", "OnFailure=vmon-fallback.service"]);
     }
-    let run_status = run_cmd
+    let run_status = match run_cmd
         .arg(&presenter_bin)
         .arg("--config")
         .arg(config_path)
         .status()
-        .context("launch vmon-presenter-test.service")?;
+        .context("launch vmon-presenter-test.service")
+    {
+        Ok(s) => s,
+        Err(err) => {
+            if let Err(rb_err) = rollback_ram_test(true) {
+                bail!("{err:#}; rollback also failed: {rb_err:#}");
+            }
+            return Err(err);
+        }
+    };
 
     let active = if run_status.success() {
         wait_for_unit_state(TEST_UNIT, &["active"], Duration::from_secs(10)).is_ok()
@@ -1083,15 +1151,7 @@ pub fn start_ram_test(bin_source_dir: &Path, config_path: &Path) -> Result<Strin
 
     if !run_status.success() || !active {
         // Automatic rollback to native display
-        let _ = fs::remove_file(RAM_UDEV_RULE_PATH);
-        let _ = Command::new("/usr/bin/udevadm")
-            .args(["control", "--reload-rules"])
-            .status();
-        let _ = Command::new("/usr/bin/udevadm")
-            .args(["trigger", "--subsystem-match=drm"])
-            .status();
-        let rollback_err = control_unit("display-manager.service", "start").err();
-        if let Some(err) = rollback_err {
+        if let Err(err) = rollback_ram_test(true) {
             bail!("vmon-presenter-test.service failed to start, and restarting display-manager.service also failed: {err:#}");
         }
         bail!("vmon-presenter-test.service failed to start; rolled back to native display");
@@ -1483,6 +1543,66 @@ mod tests {
             fs::metadata(&installed).unwrap().permissions().mode() & 0o777,
             0o644
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_physical_cards_resolves_auto_alongside_explicit_cards_and_skips_writeback() {
+        let root = make_sandbox("detect-cards");
+        let drm = root.join("drm");
+        fs::create_dir_all(drm.join("card0/device")).unwrap();
+        fs::write(drm.join("card0/device/uevent"), "DRIVER=hermes-kms\n").unwrap();
+        fs::create_dir_all(drm.join("card0/card0-DP-1")).unwrap();
+        fs::write(drm.join("card0/card0-DP-1/status"), "connected\n").unwrap();
+
+        fs::create_dir_all(drm.join("card1/device")).unwrap();
+        fs::write(drm.join("card1/device/uevent"), "DRIVER=i915\n").unwrap();
+        fs::create_dir_all(drm.join("card1/card1-Writeback-1")).unwrap();
+        fs::write(drm.join("card1/card1-Writeback-1/status"), "connected\n").unwrap();
+
+        fs::create_dir_all(drm.join("card2/device")).unwrap();
+        fs::write(drm.join("card2/device/uevent"), "DRIVER=amdgpu\n").unwrap();
+        fs::create_dir_all(drm.join("card2/card2-DP-1")).unwrap();
+        fs::write(drm.join("card2/card2-DP-1/status"), "connected\n").unwrap();
+
+        let cfg_path = root.join("mixed.toml");
+        fs::write(
+            &cfg_path,
+            r#"
+[[displays]]
+id = "explicit"
+card = "/dev/dri/card3"
+connector = "HDMI-A-1"
+[displays.virtual_driver]
+configfs_group = "vmon-a"
+[displays.layouts.fullscreen]
+[[displays.layouts.fullscreen.monitors]]
+name = "main"
+x = 0
+y = 0
+width = 0
+height = 0
+
+[[displays]]
+id = "auto-one"
+card = "auto"
+connector = "auto"
+[displays.virtual_driver]
+configfs_group = "vmon-b"
+[displays.layouts.fullscreen]
+[[displays.layouts.fullscreen.monitors]]
+name = "main"
+x = 0
+y = 0
+width = 0
+height = 0
+"#,
+        )
+        .unwrap();
+
+        let cards = detect_physical_card_names_in(Some(&cfg_path), &drm);
+        assert_eq!(cards, vec!["card2".to_string(), "card3".to_string()]);
 
         let _ = fs::remove_dir_all(&root);
     }

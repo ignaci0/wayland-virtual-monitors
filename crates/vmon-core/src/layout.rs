@@ -179,7 +179,7 @@ pub fn format_aspect_ratio(width: u32, height: u32) -> String {
     let rw = width / g;
     let rh = height / g;
 
-    // Recognize common standard aspect ratios within 1.5% tolerance.
+    // Recognize common standard aspect ratios within 2.8% tolerance (covers 3440x1440 vs 21:9).
     const COMMON: &[(f64, &str)] = &[
         (16.0 / 9.0, "16:9"),
         (16.0 / 10.0, "16:10"),
@@ -256,7 +256,7 @@ pub fn resize_to_aspect(
 /// Clamp a virtual monitor rectangle so it never exceeds the physical screen bounds `(phys_w, phys_h)`.
 /// Returns `true` if any coordinate or dimension was clamped.
 pub fn clamp_to_physical(mon: &mut VirtualMonitorRect, phys_w: u32, phys_h: u32) -> bool {
-    if phys_w == 0 || phys_h == 0 {
+    if phys_w < 64 || phys_h < 64 {
         return false;
     }
     let orig = mon.clone();
@@ -744,5 +744,19 @@ mod tests {
             (0, 0, 3440, 720)
         );
         assert!(!diag[0].overlaps(&diag[1]));
+    }
+
+    #[test]
+    fn clamp_to_physical_ignores_sub_minimum_physical_bounds() {
+        let mut m = VirtualMonitorRect {
+            name: "main".into(),
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 32,
+            refresh_hz: 0,
+        };
+        assert!(!clamp_to_physical(&mut m, 32, 32));
+        assert_eq!((m.width, m.height), (32, 32));
     }
 }

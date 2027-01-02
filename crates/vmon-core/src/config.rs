@@ -649,6 +649,28 @@ impl VmonConfig {
         }
     }
 
+    /// When the config currently contains only a single `"auto"` placeholder display,
+    /// pin it to the live `(active_card, active_connector)` so opting in a second GPU/connector
+    /// adds a new entry instead of overwriting the primary display.
+    pub fn materialize_auto_display(&mut self, active_card: &str, active_connector: &str) {
+        if self.displays.len() == 1
+            && self.displays[0].card == "auto"
+            && self.displays[0].connector == "auto"
+            && !active_card.trim().is_empty()
+            && !active_connector.trim().is_empty()
+            && active_card != "auto"
+            && active_connector != "auto"
+        {
+            let disp = &mut self.displays[0];
+            disp.card = active_card.to_string();
+            disp.connector = active_connector.to_string();
+            if disp.id.is_none() || disp.id.as_deref() == Some("primary") {
+                let base = card_basename(active_card).unwrap_or("card");
+                disp.id = Some(format!("{base}:{active_connector}"));
+            }
+        }
+    }
+
     /// Find or create a `[[displays]]` entry for `(card_path, connector_name)`.
     pub fn find_or_insert_display_mut(
         &mut self,
@@ -677,7 +699,23 @@ impl VmonConfig {
         {
             return &mut self.displays[0];
         }
-        let entry = DisplayConfig::passthrough_for(card_path, connector_name);
+        let existing_groups: HashSet<String> = self
+            .displays
+            .iter()
+            .enumerate()
+            .map(|(i, d)| d.effective_configfs_group(i))
+            .collect();
+        let mut entry = DisplayConfig::passthrough_for(card_path, connector_name);
+        if existing_groups.contains(&entry.virtual_driver.configfs_group) {
+            let base = entry.virtual_driver.configfs_group.clone();
+            for n in 2u32..1000 {
+                let cand = format!("{base}-{n}");
+                if !existing_groups.contains(&cand) {
+                    entry.virtual_driver.configfs_group = cand;
+                    break;
+                }
+            }
+        }
         self.displays.push(entry);
         self.displays.last_mut().expect("just pushed")
     }
@@ -1064,5 +1102,23 @@ height = 0
 "#;
         let cfg: VmonConfig = toml::from_str(raw).unwrap();
         assert!(cfg.validate().unwrap_err().to_string().contains("1..=8"));
+    }
+
+    #[test]
+    fn materialize_auto_display_preserves_primary_when_adding_second_gpu() {
+        let raw = include_str!("../../../config/default.toml");
+        let mut cfg: VmonConfig = toml::from_str(raw).unwrap();
+        cfg.materialize_auto_display("/dev/dri/card1", "HDMI-A-2");
+        assert_eq!(cfg.displays.len(), 1);
+        assert_eq!(cfg.displays[0].card, "/dev/dri/card1");
+        assert_eq!(cfg.displays[0].connector, "HDMI-A-2");
+        assert_eq!(cfg.displays[0].id.as_deref(), Some("card1:HDMI-A-2"));
+
+        let second = cfg.find_or_insert_display_mut("/dev/dri/card0", "eDP-1", None);
+        second.passthrough = false;
+        assert_eq!(cfg.displays.len(), 2);
+        assert_eq!(cfg.displays[0].card, "/dev/dri/card1");
+        assert_eq!(cfg.displays[1].card, "/dev/dri/card0");
+        cfg.validate().expect("two materialized displays should validate");
     }
 }

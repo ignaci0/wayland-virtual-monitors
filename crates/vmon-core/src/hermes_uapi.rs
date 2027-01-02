@@ -1,5 +1,5 @@
 //! Rust UAPI bindings for Hermes-KMS v0.5.0 (UAPI v15).
-//! Matches `third_party/Hermes-KMS/include/uapi/drm/hermes_kms_drm.h`.
+//! Subset matching `third_party/Hermes-KMS/include/uapi/drm/hermes_kms_drm.h`.
 
 use std::mem::size_of;
 
@@ -332,6 +332,12 @@ pub struct DrmVersion {
     pub desc: *mut libc::c_char,
 }
 
+impl Default for DrmVersion {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
 pub const DRM_IOCTL_VERSION: libc::c_ulong =
     ioc(IOC_READ | IOC_WRITE, DRM_IOCTL_BASE, 0x00, size_of::<DrmVersion>());
 
@@ -352,5 +358,18 @@ mod tests {
         assert_eq!(size_of::<DrmHermesKmsWaitUpdate>(), 112);
         assert_eq!(size_of::<DrmHermesKmsAcquireCursor>(), 224);
         assert_eq!(size_of::<DrmHermesKmsSessionAccess>(), 72);
+    }
+
+    #[test]
+    fn ioctl_numbers_match_linux_drm_abi() {
+        assert_eq!(DRM_IOCTL_HERMES_KMS_GET_VERSION, 0x8030_6440);
+        assert_eq!(DRM_IOCTL_HERMES_KMS_GET_CAPS, 0x8028_6441);
+        assert_eq!(DRM_IOCTL_HERMES_KMS_SET_OUTPUT, 0xc020_6443);
+        assert_eq!(DRM_IOCTL_HERMES_KMS_ACQUIRE_FRAME, 0xc0b0_6444);
+        assert_eq!(DRM_IOCTL_HERMES_KMS_SELECT_OUTPUT, 0xc050_6448);
+        assert_eq!(DRM_IOCTL_HERMES_KMS_SESSION_ACCESS, 0xc048_6449);
+        assert_eq!(DRM_IOCTL_HERMES_KMS_ACQUIRE_CURSOR, 0xc0e0_644a);
+        assert_eq!(DRM_IOCTL_HERMES_KMS_WAIT_UPDATE, 0xc070_644b);
+        assert_eq!(DRM_IOCTL_HERMES_KMS_ACQUIRE_FRAME2, 0xc0e0_644c);
     }
 }
