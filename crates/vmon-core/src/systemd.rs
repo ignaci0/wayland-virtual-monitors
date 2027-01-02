@@ -433,12 +433,14 @@ pub fn reload_daemon() -> Result<String> {
     Ok("Systemd manager reloaded (daemon-reload).".to_string())
 }
 
+type UnitFileChanges = Vec<(String, String, String)>;
+
 /// Equivalent of `systemctl enable <unit>` over pure D-Bus with Polkit interactive auth.
 pub fn enable_unit(unit_name: &str) -> Result<String> {
     let conn = Connection::system().context("connect to system D-Bus")?;
     let proxy = zbus::blocking::Proxy::new(&conn, SYSTEMD_DEST, SYSTEMD_PATH, MANAGER_IFACE)?;
     let files = vec![unit_name];
-    let _: Option<(bool, Vec<(String, String, String)>)> = proxy
+    let _: Option<(bool, UnitFileChanges)> = proxy
         .call_with_flags(
             "EnableUnitFiles",
             MethodFlags::AllowInteractiveAuth.into(),
@@ -454,7 +456,7 @@ pub fn disable_unit(unit_name: &str) -> Result<String> {
     let conn = Connection::system().context("connect to system D-Bus")?;
     let proxy = zbus::blocking::Proxy::new(&conn, SYSTEMD_DEST, SYSTEMD_PATH, MANAGER_IFACE)?;
     let files = vec![unit_name];
-    let _: Option<Vec<(String, String, String)>> = proxy
+    let _: Option<UnitFileChanges> = proxy
         .call_with_flags(
             "DisableUnitFiles",
             MethodFlags::AllowInteractiveAuth.into(),
