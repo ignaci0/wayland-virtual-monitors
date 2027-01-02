@@ -5,7 +5,8 @@ mod physical;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::os::fd::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -862,12 +863,14 @@ fn main() -> Result<()> {
         socket = %ipc_socket_path.display(),
         "vmon-presenter running"
     );
+    sd_notify("READY=1\nSTATUS=vmon-presenter active\n");
 
     while running.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(100));
     }
 
     info!("shutting down vmon-presenter cleanly");
+    sd_notify("STOPPING=1\n");
     let _ = fs::remove_file(&ipc_socket_path);
     let _ = ipc_thread.join();
     let _ = hotplug_thread.join();
@@ -886,6 +889,30 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn sd_notify(payload: &str) {
+    let Ok(socket_path) = std::env::var("NOTIFY_SOCKET") else {
+        return;
+    };
+    if !socket_path.is_empty() && !sd_notify_socket(&socket_path, payload) {
+        warn!(socket = %socket_path, "failed to send sd_notify payload");
+    }
+}
+
+fn sd_notify_socket(socket_path: &str, payload: &str) -> bool {
+    let Ok(sock) = UnixDatagram::unbound() else {
+        return false;
+    };
+    let send_res = if let Some(abstract_name) = socket_path.strip_prefix('@') {
+        match SocketAddr::from_abstract_name(abstract_name.as_bytes()) {
+            Ok(addr) => sock.send_to_addr(payload.as_bytes(), &addr),
+            Err(_) => return false,
+        }
+    } else {
+        sock.send_to(payload.as_bytes(), socket_path)
+    };
+    send_res.is_ok()
 }
 
 const IPC_IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1843,6 +1870,27 @@ mod tests {
         assert!(is_drm_hotplug_uevent("ACTION=add\0SUBSYSTEM=drm\0DEVNAME=dri/card2\0"));
         assert!(is_drm_hotplug_uevent("ACTION=remove\0SUBSYSTEM=drm\0DEVNAME=dri/card2\0"));
         assert!(!is_drm_hotplug_uevent("ACTION=change\0SUBSYSTEM=power_supply\0"));
+    }
+
+    #[test]
+    fn sd_notify_socket_delivers_readiness_datagram() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sock_path = std::env::temp_dir().join(format!(
+            "vmon-sd-notify-{}-{nanos}.sock",
+            std::process::id()
+        ));
+        let rx = UnixDatagram::bind(&sock_path).unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+
+        assert!(sd_notify_socket(sock_path.to_str().unwrap(), "READY=1\n"));
+        let mut buf = [0u8; 64];
+        let n = rx.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"READY=1\n");
+
+        let _ = fs::remove_file(&sock_path);
     }
 
     #[test]

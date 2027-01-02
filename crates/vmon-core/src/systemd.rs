@@ -973,6 +973,8 @@ pub fn uninstall_system_files() -> Result<String> {
 }
 
 fn rollback_ram_test(restart_dm: bool) -> Result<()> {
+    let _ = control_unit(TEST_UNIT, "stop");
+    let _ = wait_for_unit_state(TEST_UNIT, &["inactive", "failed"], Duration::from_secs(5));
     let _ = fs::remove_file(RAM_UDEV_RULE_PATH);
     let _ = Command::new("/usr/bin/udevadm")
         .args(["control", "--reload-rules"])
@@ -1114,8 +1116,10 @@ pub fn start_ram_test(bin_source_dir: &Path, config_path: &Path) -> Result<Strin
         return Err(err);
     }
 
-    // 4. Start transient vmon-presenter-test.service
+    // 4. Start transient vmon-presenter-test.service with Type=notify so systemd-run waits
+    //    until vmon-presenter acquires DRM master, creates Hermes-KMS cards, and binds IPC.
     let _ = control_unit(TEST_UNIT, "stop");
+    let _ = wait_for_unit_state(TEST_UNIT, &["inactive", "failed"], Duration::from_secs(5));
     let _ = Command::new("/usr/bin/systemctl")
         .args(["reset-failed", TEST_UNIT])
         .status();
@@ -1123,7 +1127,16 @@ pub fn start_ram_test(bin_source_dir: &Path, config_path: &Path) -> Result<Strin
     run_cmd
         .arg(format!("--unit={TEST_UNIT}"))
         .arg("--description=vmon-presenter RAM test")
-        .args(["-p", "Restart=on-failure", "-p", "RestartSec=1"]);
+        .args([
+            "-p",
+            "Type=notify",
+            "-p",
+            "TimeoutStartSec=20",
+            "-p",
+            "Restart=on-failure",
+            "-p",
+            "RestartSec=1",
+        ]);
     if Path::new(FALLBACK_UNIT_PATH).exists() || Path::new(SYSTEM_FALLBACK_UNIT_PATH).exists() {
         run_cmd.args(["-p", "OnFailure=vmon-fallback.service"]);
     }
@@ -1149,7 +1162,27 @@ pub fn start_ram_test(bin_source_dir: &Path, config_path: &Path) -> Result<Strin
         false
     };
 
-    if !run_status.success() || !active {
+    // Double-check the IPC socket responds before handing off to display-manager.service.
+    let ipc_ready = if active {
+        let sock = VmonConfig::from_file(config_path)
+            .map(|c| c.socket_path)
+            .unwrap_or_else(|_| crate::config::DEFAULT_SOCKET_PATH.to_string());
+        let client = crate::client::VmonClient::new(sock);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if client.status().is_ok() {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    } else {
+        false
+    };
+
+    if !run_status.success() || !active || !ipc_ready {
         // Automatic rollback to native display
         if let Err(err) = rollback_ram_test(true) {
             bail!("vmon-presenter-test.service failed to start, and restarting display-manager.service also failed: {err:#}");
@@ -1200,6 +1233,7 @@ pub fn stop_ram_test() -> Result<String> {
             .map(|_| ())
             .context("stop vmon-presenter-test.service"),
     );
+    let _ = wait_for_unit_state(TEST_UNIT, &["inactive", "failed"], Duration::from_secs(10));
     match fs::remove_file(RAM_UDEV_RULE_PATH) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {}
