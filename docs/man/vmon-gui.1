@@ -3,37 +3,58 @@
 vmon-gui \- GTK4 graphical layout editor and manager for Wayland Virtual Monitors
 .SH SYNOPSIS
 .B vmon-gui
+.RB [ \-V | \-\-version ]
 .SH DESCRIPTION
 .B vmon-gui
-is a native GTK4 desktop application (styled after GNOME Settings) for creating, editing, reordering, and applying software-defined virtual monitor layouts on Linux/Wayland.
+is a native single-instance GTK4 desktop application (styled after GNOME Settings) for creating, editing, reordering, and applying software-defined virtual monitor layouts across one or more physical displays on Linux/Wayland and Xorg.
 .PP
-It shares its IPC client, layout geometry engine, configuration parser, and D-Bus systemd management in-process with
+It shares its IPC client, layout geometry engine, configuration parser, GPU discovery, and D-Bus systemd management in-process with
 .BR vmonctl (1)
 via
 .BR vmon-core .
-Live layout editing and saving to your per-user XDG configuration require no root privileges; privileged system actions prompt via Polkit only when needed.
+Live layout editing and saving to your per-user XDG configuration require no root privileges; privileged system actions run asynchronously and prompt via Polkit only when needed.
 .SH INTERFACE
 .TP
-.B Left Sidebar (Layouts)
-Lists all available layout profiles in custom order, marking the currently live layout with an
-.B Active
-badge.
-Click
+.B Left Sidebar (GPUs, Connectors & Layouts)
+Groups connected physical monitors under their parent DRM GPU cards with a
+.B Managed / Unmanaged
+switch per GPU.
+Each managed connector provides a
+.B Split / Passthrough (1:1)
+mode toggle, a
 .B +
-to create a new layout starting with a single full-screen virtual monitor.
-Drag and drop rows (or use the
-.B Up
-/
-.B Down
-buttons) to reorder layouts; order is persisted automatically.
+button to create a new layout for that connector, and a list of layouts scoped strictly to that connector with
+.BR Active ,
+.BR User ,
+.BR Unsynced ,
+and
+.B System
+badges.
+Drag and drop layout rows within a connector group to reorder them; order is persisted automatically.
+.TP
+.B Layout Profile Bar
+Edit the profile name,
+.B Apply
+live to the selected physical display,
+.B Save
+to your per-user config,
+.B Sync to System
+(atomically updates
+.I /etc/vmon/config.toml
+and reloads
+.BR vmon-presenter (8)),
+.B Delete
+the profile, or rollback to the last saved state.
 .TP
 .B Display Arrangement & Selected Monitor
-Interactive proportional canvas of your physical monitor showing each virtual pane's index, name, resolution, and aspect ratio.
+Interactive proportional canvas of the selected physical monitor showing each virtual pane's index, name, resolution, and aspect ratio.
 Click any pane to select and edit its
 .BR Name ,
 .BR Position " (X, Y),"
 .BR Resolution " (Width x Height),"
-or resize to common aspect ratios
+click
+.B Fill
+to expand the selected pane into available gaps without moving or overlapping neighbors, or resize to common aspect ratios
 .RB ( 16:9 , " 16:10" , " 21:9" , " 4:3" , " 3:2" , " 1:1" , " 9:16" )
 with either
 .B Lock Height
@@ -49,13 +70,18 @@ Provides safe
 .B Permanent Service Lifecycle
 controls for
 .B vmon-presenter.service
-over D-Bus (Start, Restart, Stop, Enable, Disable, Daemon Reload), and a
+over D-Bus (Start, Restart, Stop, Enable, Disable, Daemon Reload), a
 .B Permanent Installation
 checklist with
-.B Install Permanently
+.BR "Sync Config" ,
+.BR "Install Permanently" ,
 and
 .B Uninstall
-actions.
+actions, and an optional
+.B GDM Login Screen
+card to sync or remove
+.I monitors.xml
+for GDM.
 .SH KEYBOARD SHORTCUTS
 .TP
 .B Ctrl+S

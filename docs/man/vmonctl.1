@@ -13,7 +13,7 @@ communicates directly with the running
 .BR vmon-presenter (8)
 daemon over its Unix domain socket and with
 .BR systemd (1)
-over D-Bus to inspect, switch, split, and manage software-defined virtual monitors on Linux/Wayland.
+over D-Bus to inspect, switch, split, and manage software-defined virtual monitors on Linux/Wayland and Xorg.
 .PP
 All live layout, split, status, and reload operations run unprivileged without requiring root permissions.
 Privileged systemd lifecycle actions prompt for authorization via Polkit only when required.
@@ -28,13 +28,18 @@ Defaults to
 .TP
 .BR \-h ", " \-\-help
 Print usage information and exit.
+.TP
+.BR \-V ", " \-\-version
+Print version information and exit.
 .SH COMMANDS
 .TP
 .B status
-Display the active physical DRM card, connector, resolution, refresh rate, virtual Hermes-KMS card, active layout name, total presented frames, and per-output geometry/frame/cursor state.
+Display all active physical displays (DRM card, connector, resolution, refresh rate, passthrough/CPU-fallback flags), their virtual Hermes-KMS cards, active layout names, total presented frames, and per-output geometry/frame/cursor state.
 .TP
-.B list
-List all configured layouts from both your per-user config
+.BI list " " "\fR[\fP\-d|\-\-display \fIDISPLAY\fP\fR]\fP"
+List all configured layouts for the target display (by ID,
+.IR cardN:connector ,
+or unique connector name; defaults to the primary display) from both your per-user config
 .RI ( ~/.config/vmon/config.toml )
 and the running daemon
 .RI ( /etc/vmon/config.toml ),
@@ -42,15 +47,13 @@ marking the active layout with
 .BR * .
 Layouts that are only in one file or differ between them are tagged accordingly.
 .TP
-.BI layout " NAME"
-Hot-switch to a named layout profile (for example
-.I fullscreen
-or a user-defined preset) without restarting your desktop environment or window manager.
+.BI layout " NAME " "\fR[\fP\-d|\-\-display \fIDISPLAY\fP\fR]\fP"
+Hot-switch to a named layout profile on the target display without restarting your desktop environment or window manager.
 If the layout exists only in your per-user config or differs from
 .IR /etc/vmon/config.toml ,
 it is resolved against the active physical display dimensions and applied live under its profile name.
 .TP
-.BI split " TARGET DIRECTION " "\fR[\fP\-r|\-\-ratio \fIRATIO\fP\fR]\fP"
+.BI split " TARGET DIRECTION " "\fR[\fP\-r|\-\-ratio \fIRATIO\fP\fR]\fP \fR[\fP\-D|\-\-display \fIDISPLAY\fP\fR]\fP"
 Dynamically split an active virtual monitor on the fly.
 .I TARGET
 is either the monitor's name (e.g.\&
@@ -71,8 +74,8 @@ and
 (default
 .BR 0.5 ).
 .TP
-.BI apply " SPEC..."
-Apply an ad-hoc geometry on the fly.
+.BI apply " SPEC... " "\fR[\fP\-d|\-\-display \fIDISPLAY\fP\fR]\fP"
+Apply an ad-hoc geometry on the fly on the target display.
 Each
 .I SPEC
 uses the format
@@ -81,8 +84,15 @@ uses the format
 .BR "vmonctl apply top=880x720+0+0 bottom=880x720+0+720 main=2560x1440+880+0" ).
 .TP
 .B reload
-Reload layout profiles from the active configuration file without restarting
-.BR vmon-presenter (8).
+Reload
+.I /etc/vmon/config.toml
+on the running
+.BR vmon-presenter (8)
+daemon, updating layouts in-place and hot-restarting any display whose hardware/driver settings (such as
+.B max_outputs
+or
+.BR passthrough )
+changed.
 .TP
 .BI service " ACTION " "\fR[\fP\-u|\-\-unit \fIUNIT\fP\fR]\fP"
 Control the presenter systemd service directly over D-Bus
@@ -98,41 +108,60 @@ is one of:
 or
 .BR daemon-reload .
 .TP
-.BI system " ACTION " "\fR[\fP\-\-enable\fR]\fP"
-Inspect or manage system installation and safe RAM-only test mode.
-.I ACTION
+.BI system " SUBCOMMAND"
+Inspect or manage system installation, config sync, GDM monitors sync, and safe RAM-only test mode.
+.I SUBCOMMAND
 is one of:
 .RS
 .TP
 .B status
-Show installation status of systemd units, boot state, permanent vs.\& RAM-only udev rules, binaries, system config, and the
+Show installation status of systemd units, boot state, permanent vs.\& RAM-only udev rules, binaries, system config, isolated GPUs, user/system config sync state,
 .B hermes_kms
-kernel module.
+kernel module, and GDM
+.I monitors.xml
+sync state.
 .TP
-.B install
+.BI install " " "\fR[\fP\-\-enable\fR] [\fP\-\-config \fIPATH\fP\fR]\fP"
 Install binaries, systemd units, emergency fallback script, udev seat rule, and (if available) register
 .B hermes_kms
-via DKMS. Pass
+via DKMS.
+Pass
 .B \-\-enable
 to enable
 .B vmon-presenter.service
-at boot.
+at boot, and optionally
+.B \-\-config
+to specify the source config installed to
+.I /etc/vmon/config.toml
+(defaults to your active user/system config).
 .TP
 .B uninstall
 Disable and remove systemd units, fallback script, and udev seat rules while preserving configuration files.
 .TP
-.B sync-config
+.BI sync-config " " "\fR[\fP\-\-config \fIPATH\fP\fR]\fP"
 Validate and atomically copy your per-user config
 .RI ( ~/.config/vmon/config.toml ,
 or the path given by
 .BR \-\-config )
 to
-.I /etc/vmon/config.toml
-and reload the running
+.IR /etc/vmon/config.toml ,
+update permanent udev seat-isolation rules if installed, and reload the running
 .BR vmon-presenter (8)
 daemon so CLI, GUI, and boot defaults stay in sync.
 .TP
-.B test-start
+.BI sync-gdm-monitors " " "\fR[\fP\-\-monitors-xml \fIPATH\fP\fR]\fP"
+Copy your GNOME/Mutter
+.I monitors.xml
+(default
+.IR ~/.config/monitors.xml )
+into GDM's per-seat config directory so the GDM login screen matches your desktop monitor arrangement.
+.TP
+.B clear-gdm-monitors
+Remove any synced
+.I monitors.xml
+from GDM's config directory (leaving user sessions untouched).
+.TP
+.BI test-start " " "\fR[\fP\-\-config \fIPATH\fP\fR]\fP"
 Start non-persistent RAM-only test mode (writes the udev rule only to
 .IR /run/udev/rules.d/ ,
 so rebooting always restores stock settings). Restarts the display manager.
@@ -144,20 +173,20 @@ Stop RAM-only test mode, remove the RAM udev rule, and restore the display manag
 .B shutdown
 Gracefully stop the running
 .BR vmon-presenter (8)
-daemon and restore the physical display's original CRTC state.
+daemon and restore each physical display's original CRTC state.
 .SH EXAMPLES
 .PP
-Show current status:
+Show current status across all displays:
 .RS
 .nf
 vmonctl status
 .fi
 .RE
 .PP
-Split the left monitor into stacked top and bottom halves:
+Split the left monitor on a specific display into stacked top and bottom halves:
 .RS
 .nf
-vmonctl split left horizontal
+vmonctl split left horizontal -D card1:DP-1
 .fi
 .RE
 .PP
